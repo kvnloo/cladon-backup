@@ -1,6 +1,21 @@
 # Changelog
 
-All notable changes to CLADON. Benchmarks are in the [README](README.md).
+## v1.5.0 (2026-12-21)
+
+### Major Architectural Rebuilds
+- **Plan-7 Match-State Structural Profile-HMM (`N > 256`, `cladon_profile_hmm_project`):**
+  - Replaces legacy Voronoi hub-frame concatenation above `N = 256` with canonical full-length farthest-point medoids (`K_core = 64`, `len >= 0.65 * median`), majority-rule Match classification (`occ >= 0.50` and `col_gamma >= 0.05`), Plan-7 position-specific Dirichlet transitions (`alpha0 = 1/sqrt(K_core)`), near-node CTMC profiles (`t_near` protein, `0.5 * t_near` DNA; KA beta fitted per family via `solve_ka_beta_from_sample`), and OpenMP 5-state bi-affine projection with deterministic left-aligned insert packing.
+  - **Balifam 1000 (all 56 families, H100 GPU PLM):** SP **0.7918 -> 0.8922 (+10.04 pp)**, TC **0.4769 -> 0.6529 (+17.60 pp)**, mean width **11.23x -> 2.66x (4.2x narrower)**, and 5.9x faster (362.0 s per-fam sum, 371.9 s across 2 shards vs. 2205.9 s in v1.4.0); resolves tail collapses (`PF00687` 0.159 -> 0.828, `PF00079` 0.260 -> 0.955, `PF02868` 0.261 -> 0.904); 40 families gain >2 pp SP (5 lose >2 pp) and 34 gain >5 pp TC (4 lose >5 pp).
+  - **Preserves `N <= 256` progressive consistency:** Balifam 100 SP **0.8999**, width **2.27x**; exact SP/TC parity on Mattbench twilight (`0.4005 / 0.2738`), Mattbench superfamily (`0.6966 / 0.4603`), BAliBASE-DNA auto (`0.8956 / 0.7593`), and Rfam 20 (`0.8938 / 0.6721`, `13.79 s`); N = 1,024 random proteins & distinct DNA collapse to `1.00x` with zero homology-gate veto.
+  - **NaN-free homology & gzip FASTA:** Guards `NaN`/`Inf` propagation in forward block-null scoring (`4/100` on unrelated CATH folds, `0` NaNs) and incorporates merged single-open `os.PathLike` / `.fa.gz` FASTA support with lazy `gzip` import.
+- **Boost-Free PathML ML Phylogeny Kernel (`cladon_pathml.hpp`) & 5-Branch Quartet Support:**
+  - Unified Boost-free C++20/OpenMP Gamma4 ML kernel gated by `N <= 2,500`, `pml_mat_bytes <= 48 MiB`, and `pml_tree_bytes <= 1,536 MiB` (checked after `setup_patterns` and before choosing `eng.R`), covering DNA up to `N = 2,500` (incl. SILVA 2,500) and protein up to `N = 1,966` (incl. `sim_1000taxa`) while keeping over-budget, `--indel` (`N > 2,000`), and larger matrices on the lean FP32/CAT20 or Gamma2 megascale engine with direct C++ path & rate-category telemetry.
+  - Implements 4-branch path-conditional SPR profiling, Fréchet-adjoint/Hellinger projected L-BFGS (`m = 16`), linearized + 5-branch quartet NNI polish, sublinear rate-stratified Pareto nomination (`2.5 * log2(N)`), Phase 0 BIC stopping (`0.5 * log(m)` per move) + Phase 1 exact ML polish, and monotonic Gamma4 quantiles (`alpha >= 1e4` Gaussian switch, `2,000`-term series cap, `< 4e-5` vs. SciPy over `1e-4..1e8`, measured `3.03e-5` at `10,000`, `0` order violations).
+  - **Empirical phylogenies (all 11 open matrices):** Beats v1.4.0 on 11/11 (mean +22.08 LL) at 4.0x–34.9x faster runtime (`dna_994` 1,314.5 s -> 76.9 s, beating RAxML-NG `+FC+G4`); beats FastTree2 by +1,898.7 LL on SILVA 138.2 M=1,200 (+3,013.3 LL vs. v1.4.0) and +1,886.2 LL on M=1,891 (+6,911.7 LL vs. v1.4.0).
+  - **Exact 5-branch quartet max-minus-min RELL support & legacy Newton:** Cuts 20x32t star false splits to 4–5/580 (0.69–0.86%), paired P160 from 17/157 to 0/157 (10.5x faster), paired DNA 2,048 from 79/2,045 to 2/2,045 (0.10%), finite-branch stars to 0/145, hard polytomies to 0/125 unplanted (20/20 true clades kept), N = 160/256 i.i.d. DNA (20 draws) to 0.00–0.13%, and N = 256 protein to 2/253 (86.1 s); legacy convergence-stopping Newton cuts P2048 false splits 44 -> 29/2,045 and P2600 56 -> 39/2,597.
+
+### Audit Residuals & Bug Fixes
+- Computed site patterns before choosing `eng.R` so over-budget and `--indel` DNA above `N = 2,000` preserve `Gamma2 (R = 2)`, exposed exact executed C++ `tree_scaling_path` and `n_rate_categories` directly to Python, restored monotone best-alpha tracking (`best_a_mon`), added safe `N = 3` Fitch guard, and added `7` live-mutant-verified regression tests (`112 passed, 1 skipped`).
 
 ## v1.4.0 (2026-12-20)
 

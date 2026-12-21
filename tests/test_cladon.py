@@ -372,7 +372,7 @@ def test_large_n_substitution_only_no_overgapping():
         a[mask] = rng.choice(A, int(mask.sum()))
         recs.append((f"s{k}", "".join(a)))
     m = Cladon(device="cpu").align(recs, alphabet="dna", run_null_calibration=False)
-    assert m.stats["scaling_path"] == "megascale_voronoi"
+    assert m.stats["scaling_path"] == "plan7_medoid_hmm"
     assert m.stats["n_cols"] <= 125
 
 
@@ -439,7 +439,7 @@ def test_megascale_hub_frame_protein_preserves_sequences():
         arr[mask] = rng.choice(aa, int(mask.sum()))
         recs.append((f"p{k}", "".join(arr)))
     m = cl.align(recs, alphabet="protein", run_null_calibration=False)
-    assert m.stats["scaling_path"] == "megascale_voronoi"
+    assert m.stats["scaling_path"] == "plan7_medoid_hmm"
     assert len(m.aligned_seqs) == 1020
     assert len({len(s) for s in m.aligned_seqs}) == 1
     assert m.aligned_seqs[0].replace("-", "") == recs[0][1]

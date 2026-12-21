@@ -75,6 +75,20 @@ def _load_native():
     ]
     lib.cladon_run_msa.restype = ctypes.c_int
 
+    lib.cladon_profile_hmm_project.argtypes = [
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_float,
+    ]
+    lib.cladon_profile_hmm_project.restype = ctypes.c_int
+
     lib.cladon_msa_get_dims.argtypes = [c_i32_p, c_i32_p, c_f32_p]
     lib.cladon_msa_get_dims.restype = ctypes.c_int
 
@@ -689,16 +703,26 @@ class Cladon:
                 em_d1, em_e1, em_d2, em_e2, 1,
                 _p_f32(r_sc), _p_f32(n_sc), None,
             )
-            diffs = r_sc.astype(np.float64) - n_sc.astype(np.float64)
+            r64 = r_sc.astype(np.float64)
+            n64 = n_sc.astype(np.float64)
+            fin = np.isfinite(r64) & np.isfinite(n64)
+            if int(np.sum(fin)) < 2:
+                return False, 0.0, 1.0, 0.0, 0.0
+            diffs = r64[fin] - n64[fin]
+            n_fin = len(diffs)
             mean_d = float(np.mean(diffs))
             sd_d = float(np.std(diffs, ddof=1))
-            se = sd_d / math.sqrt(k_pairs)
-            if se < 1e-6:
-                t_val = 0.0 if abs(mean_d) < 1e-4 else (100.0 if mean_d > 0.0 else -100.0)
+            se = sd_d / math.sqrt(n_fin)
+            if not math.isfinite(se) or se < 1e-6:
+                t_val = 0.0 if (not math.isfinite(mean_d) or abs(mean_d) < 1e-4) else (100.0 if mean_d > 0.0 else -100.0)
             else:
                 t_val = mean_d / se
-            p_val = float(_student_t_sf(t_val, float(k_pairs - 1)))
-            return (p_val < self._NULL_ALPHA), t_val, p_val, float(np.mean(n_sc)), float(np.std(n_sc, ddof=1))
+            p_val = float(_student_t_sf(t_val, float(n_fin - 1)))
+            if not math.isfinite(p_val):
+                p_val = 1.0
+            n_mu = float(np.mean(n64[fin]))
+            n_sd = float(np.std(n64[fin], ddof=1)) if n_fin >= 2 else 0.0
+            return (p_val < self._NULL_ALPHA), float(t_val), float(p_val), (n_mu if math.isfinite(n_mu) else 0.0), (n_sd if math.isfinite(n_sd) else 0.0)
 
         if k_pairs >= 1:
             u_list = [testable[2 * i] for i in range(k_pairs)]
@@ -720,9 +744,11 @@ class Cladon:
             em_d1, em_e1, em_d2, em_e2, 0,
             _p_f32(r_sc), None, _p_f32(stats4),
         )
-        p_val = float(stats4[0])
-        z_val = float(stats4[1])
-        return (p_val < self._NULL_ALPHA), z_val, p_val, float(stats4[2]), float(stats4[3])
+        p_val = float(stats4[0]) if math.isfinite(float(stats4[0])) else 1.0
+        z_val = float(stats4[1]) if math.isfinite(float(stats4[1])) else 0.0
+        n_mu  = float(stats4[2]) if math.isfinite(float(stats4[2])) else 0.0
+        n_sd  = float(stats4[3]) if math.isfinite(float(stats4[3])) else 0.0
+        return (p_val < self._NULL_ALPHA), z_val, p_val, n_mu, n_sd
 
     def _align_codon_mode(
         self,
@@ -888,25 +914,117 @@ class Cladon:
 
             z_for_sketch = zp_f32 if zp_f32 is not None else (zp_f16.view(np.float16) if zp_f16 is not None else None)
             sketches = np.ascontiguousarray(_build_multiscale_sketches(N, offsets, aa_flat, q3, z_for_sketch, ds.alphabet), dtype=np.float32)
-            eu, ev, spanner_mode, hub_ids = _build_canonical_spanner_with_hubs(sketches)
-
             D_emb = int(zp_f32.shape[1]) if zp_f32 is not None else (int(zp_f16.shape[1]) if zp_f16 is not None else 0)
-            rc = self.lib.cladon_run_msa(
-                N, _p_i64(offsets), _p_u8(aa_flat),
-                _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
-                _p_f32(sketches), int(sketches.shape[1]),
-                len(eu), _p_i32(eu), _p_i32(ev),
-                A_dim,
-                _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
-                _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
-                D_emb,
-                self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
-                self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
-                _p_i32(hub_ids) if len(hub_ids) > 0 else None, len(hub_ids),
-            )
-            if rc != 0:
-                raise RuntimeError("Native CLADON MSA failed")
+            k_core_cap = 64
+            match_occ_min = 0.50
+            use_plan7 = (N > 256)
+            if use_plan7:
+                lens_u = offsets[1:] - offsets[:-1]
+                med_l = float(np.median(lens_u))
+                elig = [i for i in range(N) if float(lens_u[i]) >= 0.65 * med_l]
+                if len(elig) < k_core_cap:
+                    elig = sorted(range(N), key=lambda i: (-int(lens_u[i]), i))[:k_core_cap]
+                    elig.sort()
+                sk_e = sketches[elig]
+                sk_n = sk_e / np.maximum(np.linalg.norm(sk_e, axis=1, keepdims=True), 1e-8)
+                mean_v = sk_n.mean(axis=0)
+                mean_v /= max(float(np.linalg.norm(mean_v)), 1e-8)
+                d0 = 1.0 - (sk_n @ mean_v)
+                first_loc = int(np.argmin(d0))
+                chosen_loc = [first_loc]
+                min_dist = 1.0 - (sk_n @ sk_n[first_loc])
+                min_dist[first_loc] = -1.0
+                for _ in range(k_core_cap - 1):
+                    nxt = int(np.argmax(min_dist))
+                    chosen_loc.append(nxt)
+                    d_new = 1.0 - (sk_n @ sk_n[nxt])
+                    min_dist = np.minimum(min_dist, d_new)
+                    min_dist[nxt] = -1.0
+                core_ids = np.ascontiguousarray(sorted(elig[i] for i in chosen_loc), dtype=np.int32)
+                K_c = len(core_ids)
+
+                c_lens = np.array([int(offsets[u + 1] - offsets[u]) for u in core_ids], dtype=np.int64)
+                c_off = np.zeros(K_c + 1, dtype=np.int64)
+                np.cumsum(c_lens, out=c_off[1:])
+                tot_c = int(c_off[-1])
+                c_aa = np.empty(tot_c, dtype=np.uint8)
+                c_q3 = np.empty((tot_c, 20), dtype=np.float32) if q3 is not None else None
+                c_qp = np.empty((tot_c, 20), dtype=np.float32) if qp is not None else None
+                c_z32 = np.empty((tot_c, D_emb), dtype=np.float32) if zp_f32 is not None else None
+                c_z16 = np.empty((tot_c, D_emb), dtype=np.uint16) if zp_f16 is not None else None
+                for k_i, u in enumerate(core_ids):
+                    s0, s1 = int(offsets[u]), int(offsets[u + 1])
+                    d0_i, d1_i = int(c_off[k_i]), int(c_off[k_i + 1])
+                    c_aa[d0_i:d1_i] = aa_flat[s0:s1]
+                    if c_q3 is not None: c_q3[d0_i:d1_i] = q3[s0:s1]
+                    if c_qp is not None: c_qp[d0_i:d1_i] = qp[s0:s1]
+                    if c_z32 is not None: c_z32[d0_i:d1_i] = zp_f32[s0:s1]
+                    if c_z16 is not None: c_z16[d0_i:d1_i] = zp_f16[s0:s1]
+
+                c_sk = np.ascontiguousarray(sketches[core_ids], dtype=np.float32)
+                c_eu, c_ev, _, _ = _build_canonical_spanner_with_hubs(c_sk)
+                rc_c = self.lib.cladon_run_msa(
+                    K_c, _p_i64(c_off), _p_u8(c_aa),
+                    _p_f32(c_q3), _p_f32(c_z32), _p_u16(c_z16), _p_f32(c_qp),
+                    _p_f32(c_sk), int(c_sk.shape[1]),
+                    len(c_eu), _p_i32(c_eu), _p_i32(c_ev),
+                    A_dim,
+                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                    D_emb,
+                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
+                    None, 0,
+                )
+                if rc_c != 0:
+                    raise RuntimeError("Native CLADON Plan-7 backbone MSA failed")
+                b_N = ctypes.c_int32(0); b_M = ctypes.c_int32(0)
+                b_stats6 = np.zeros(6, dtype=np.float32)
+                self.lib.cladon_msa_get_dims(ctypes.byref(b_N), ctypes.byref(b_M), _p_f32(b_stats6))
+                M_B = int(b_M.value)
+                core_pos = np.empty((K_c, M_B), dtype=np.int32)
+                core_gamma = np.empty(M_B, dtype=np.float32)
+                if M_B > 0:
+                    self.lib.cladon_msa_copy_result(_p_i32(core_pos), _p_f32(core_gamma))
+                em_d1_b = float(b_stats6[0]) if b_stats6[0] > 0 else (0.030 if is_prot else 0.012)
+                em_e1_b = float(b_stats6[1]) if b_stats6[1] > 0 else (0.68 if is_prot else 0.86)
+                em_d2_b = float(b_stats6[2]) if b_stats6[2] > 0 else (0.006 if is_prot else 0.002)
+                em_e2_b = float(b_stats6[3]) if b_stats6[3] > 0 else (0.94 if is_prot else 0.96)
+                rc = self.lib.cladon_profile_hmm_project(
+                    N, _p_i64(offsets), _p_u8(aa_flat),
+                    _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
+                    A_dim,
+                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                    D_emb,
+                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    K_c, _p_i32(core_ids), M_B, _p_i32(core_pos), _p_f32(core_gamma),
+                    em_d1_b, em_e1_b, em_d2_b, em_e2_b,
+                    match_occ_min,
+                )
+                if rc != 0:
+                    raise RuntimeError("Native CLADON Plan-7 Profile-HMM projection failed")
+                eu, ev, spanner_mode = c_eu, c_ev, "plan7_medoid_hmm"
+            else:
+                eu, ev, spanner_mode, hub_ids = _build_canonical_spanner_with_hubs(sketches)
+                rc = self.lib.cladon_run_msa(
+                    N, _p_i64(offsets), _p_u8(aa_flat),
+                    _p_f32(q3), _p_f32(zp_f32), _p_u16(zp_f16), _p_f32(qp),
+                    _p_f32(sketches), int(sketches.shape[1]),
+                    len(eu), _p_i32(eu), _p_i32(ev),
+                    A_dim,
+                    _p_f64(pi_seq), _p_f64(ev_seq), _p_f64(U_seq), _p_f64(Uinv_seq),
+                    _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
+                    D_emb,
+                    self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
+                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
+                    _p_i32(hub_ids) if len(hub_ids) > 0 else None, len(hub_ids),
+                )
+                if rc != 0:
+                    raise RuntimeError("Native CLADON MSA failed")
 
             out_N = ctypes.c_int32(0)
             out_M = ctypes.c_int32(0)
@@ -1357,11 +1475,21 @@ class Cladon:
             raise RuntimeError("Native CLADON tree inference failed")
 
         stats4 = np.zeros(4, dtype=np.float64)
-        counts5 = np.zeros(5, dtype=np.int32)
-        nwk_b = self.lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts5))
+        counts7 = np.zeros(7, dtype=np.int32)
+        nwk_b = self.lib.cladon_phylo_get_newick(_p_f64(stats4), _p_i32(counts7))
         nwk = nwk_b.decode("utf-8")
-        sel_idx = int(counts5[4])
+        sel_idx = int(counts7[4])
         sel_model = cand_names[sel_idx] if 0 <= sel_idx < len(cand_names) else cand_names[0]
+        used_pathml = int(counts7[5])
+        used_R = int(counts7[6])
+        if used_pathml == 1:
+            t_path = "pathml_g4_spr"
+        elif N <= 2000:
+            t_path = "bionj_fitch_ml_nni_spr"
+        elif used_R == 1:
+            t_path = "landmark_bme_cat20_f32_nni"
+        else:
+            t_path = "landmark_bme_g2_f32_nni"
 
         return PhyloResult(
             newick=nwk,
@@ -1375,11 +1503,12 @@ class Cladon:
                 "n_cols": M,
                 "selected_model": sel_model,
                 "mu_indel": round(float(stats4[3]), 5),
-                "n_nni_swaps": int(counts5[0]),
-                "n_spr_moves": int(counts5[1]),
-                "used_c20": int(counts5[2]),
-                "used_indel": int(counts5[3]),
-                "tree_scaling_path": "bionj_g4_spr" if N <= 128 else ("bionj_fitch_ml_nni_spr" if N <= 1200 else ("landmark_bme_g4_nni" if N <= 2000 else ("landmark_bme_cat20_f32_nni" if (is_prot and not use_c20_model) else "landmark_bme_g2_f32_nni"))),
+                "n_nni_swaps": int(counts7[0]),
+                "n_spr_moves": int(counts7[1]),
+                "used_c20": int(counts7[2]),
+                "used_indel": int(counts7[3]),
+                "n_rate_categories": used_R,
+                "tree_scaling_path": t_path,
             },
         )
 

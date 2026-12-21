@@ -2,6 +2,7 @@
 #include "cladon_encoder.hpp"
 #include "cladon_msa_core.hpp"
 #include "cladon_phylo_core.hpp"
+#include "cladon_pathml.hpp"
 #include <mutex>
 #include <memory>
 #include <cstring>
@@ -37,6 +38,8 @@ struct LastPhyloResult {
     int used_c20 = 0;
     int used_indel = 0;
     int best_model_idx = 0;
+    int used_pathml = 0;
+    int used_R = 4;
 };
 static thread_local LastPhyloResult g_last_phylo;
 
@@ -350,7 +353,11 @@ int cladon_score_forward_block_null(
                     for (int b = 0; b < 5; ++b) { bs[b] = cuts[perm[b]]; bl[b] = cuts[perm[b] + 1] - cuts[perm[b]]; }
                     float ln = forward_logz_block_perm(Sn, bs, bl, 5, prm);
                     float lf = forward_logz_block_perm(Sf, bs, bl, 5, prm);
-                    return fast_logaddexp(ln, lf) - 0.69314718f;
+                    if (!std::isfinite(ln) && !std::isfinite(lf)) return 0.0f;
+                    if (!std::isfinite(ln)) return lf;
+                    if (!std::isfinite(lf)) return ln;
+                    float res_lz = fast_logaddexp(ln, lf) - 0.69314718f;
+                    return std::isfinite(res_lz) ? res_lz : 0.0f;
                 };
                 out_real[idx] = eval_p(ID5);
                 if (out_null) {
@@ -1259,7 +1266,8 @@ int cladon_run_msa(
             double sum_wA = 0.0, sum_wB = 0.0;
             for (int u : A.seqs) sum_wA += seq_weights[u];
             for (int v : B.seqs) sum_wB += seq_weights[v];
-            double cov = (sum_wA * sum_wB > 1e-12) ? (total_edge_w / (sum_wA * sum_wB)) : 0.0;
+            double denom_cov = std::min(sum_wA, sum_wB);
+            double cov = (denom_cov > 1e-12) ? (total_edge_w / denom_cov) : 0.0;
             alpha_post = (cov > 0.0) ? (float)std::min(1.0, cov / (cov + 0.01)) : 0.0f;
             need_prof_score = (cov < 0.01);
         }
@@ -1757,6 +1765,508 @@ int cladon_run_msa(
     return 0;
 }
 
+
+// =================================================================================================
+// Plan-7 Match-State Structural Profile-HMM Projection (O(N * M_match * L) OpenMP):
+// Takes a K_core aligned backbone (pos [K_core, M_B], sequence weights [K_core]), classifies Match
+// states by exact majority rule (weighted occupancy >= match_occ_min, default 0.50; ZERO branching
+// on homology!), builds 3-channel structural emission profiles (AA/nt CTMC + 3Di CTMC + CladonESM35
+// EBA embeddings + PSSM), projects ALL N sequences independently in OpenMP parallel using 5-state
+// bi-affine Gotoh/Viterbi with the backbone's fitted EM gap parameters, and deterministically packs
+// inter-match Insert buffers into max_u(ins_len[u, m]) columns (eliminating O(N) column inflation!).
+// =================================================================================================
+int cladon_profile_hmm_project(
+    int N,
+    const int64_t* offsets,
+    const uint8_t* aa_flat,
+    const float* q3di_flat,
+    const float* zperp_f32,
+    const uint16_t* zperp_f16,
+    const float* qpssm_flat,
+    int A_dim,
+    const double* pi_seq, const double* ev_seq, const double* U_seq, const double* Uinv_seq,
+    const double* pi_3di, const double* ev_3di, const double* U_3di, const double* Uinv_3di,
+    int D_emb,
+    float rho_3di, float w_seq, float w_3di, float w_emb, float w_pssm,
+    int K_core,
+    const int* core_ids,
+    int M_B,
+    const int* core_pos,
+    const float* core_col_gamma,
+    float em_d1, float em_e1, float em_d2, float em_e2,
+    float match_occ_min
+) {
+    if (N <= 0 || K_core <= 0 || M_B <= 0) return -1;
+    auto fp16_to_f32 = [](uint16_t h) -> float {
+        uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+        uint32_t e = (h >> 10) & 0x1Fu;
+        uint32_t m = h & 0x03FFu;
+        uint32_t bits;
+        if (e == 0) {
+            if (m == 0) bits = s;
+            else {
+                e = 127 - 14;
+                while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                m &= 0x03FFu;
+                bits = s | (e << 23) | (m << 13);
+            }
+        } else if (e == 31) {
+            bits = s | 0x7F800000u | (m << 13);
+        } else {
+            bits = s | ((e + 112u) << 23) | (m << 13);
+        }
+        float out; std::memcpy(&out, &bits, sizeof(float)); return out;
+    };
+    std::vector<int> lens(N, 0);
+    for (int u = 0; u < N; ++u) lens[u] = (int)(offsets[u + 1] - offsets[u]);
+
+    // Step 1: Henikoff-style sequence weights across the K_core backbone sequences (exact permutation invariance)
+    std::vector<double> c_w(K_core, 1.0 / (double)K_core);
+    {
+        std::vector<double> w_acc(K_core, 0.0);
+        int active_cols = 0;
+        for (int c = 0; c < M_B; ++c) {
+            int cnt[32] = {0};
+            int n_syms = 0, n_pres = 0;
+            for (int k = 0; k < K_core; ++k) {
+                int r = core_pos[(size_t)k * M_B + c];
+                if (r >= 0) {
+                    int u = core_ids[k];
+                    uint8_t a = aa_flat[offsets[u] + r];
+                    if (a < A_dim) { if (cnt[a] == 0) n_syms++; cnt[a]++; n_pres++; }
+                }
+            }
+            if (n_syms >= 2 && n_pres >= 2) {
+                active_cols++;
+                for (int k = 0; k < K_core; ++k) {
+                    int r = core_pos[(size_t)k * M_B + c];
+                    if (r >= 0) {
+                        int u = core_ids[k];
+                        uint8_t a = aa_flat[offsets[u] + r];
+                        if (a < A_dim && cnt[a] > 0) w_acc[k] += 1.0 / ((double)n_syms * (double)cnt[a]);
+                    }
+                }
+            }
+        }
+        double sw = 0.0;
+        for (int k = 0; k < K_core; ++k) sw += w_acc[k];
+        if (active_cols > 0 && sw > 1e-12) {
+            for (int k = 0; k < K_core; ++k) c_w[k] = w_acc[k] / sw;
+        }
+    }
+
+    // Step 2: Canonical Plan-7 expected-homologous-occupancy Match-state classification:
+    // A backbone column c is a conserved Match state iff its expected fraction of homologously
+    // aligned backbone sequences occ[c] >= match_occ_min (0.50 majority rule) with positive consistency
+    // col_gamma[c] >= 0.05 (zero dataset-level homology branching; yields M_m = 0 on structureless noise).
+    std::vector<int> match_cols;
+    match_cols.reserve(M_B);
+    for (int c = 0; c < M_B; ++c) {
+        double occ = 0.0;
+        for (int k = 0; k < K_core; ++k) {
+            if (core_pos[(size_t)k * M_B + c] >= 0) occ += c_w[k];
+        }
+        double gam = core_col_gamma ? std::clamp((double)core_col_gamma[c], 0.0, 1.0) : 1.0;
+        if ((float)occ >= match_occ_min && gam >= 0.05) match_cols.push_back(c);
+    }
+    const int M_m = (int)match_cols.size();
+
+    // If M_m == 0 (e.g. completely unrelated/structureless input where no column reaches majority occupancy),
+    // every sequence sits cleanly in the single inter-match insert buffer -> exact width = max_u(lens[u])!
+    if (M_m == 0) {
+        int M_out = 0;
+        for (int u = 0; u < N; ++u) M_out = std::max(M_out, lens[u]);
+        g_last_msa = LastMSAResult{};
+        g_last_msa.N = N;
+        g_last_msa.M = M_out;
+        g_last_msa.aln_pos.assign((size_t)N * (size_t)M_out, -1);
+        g_last_msa.col_gamma.assign(M_out, 0.0f);
+        for (int u = 0; u < N; ++u) {
+            for (int r = 0; r < lens[u]; ++r) g_last_msa.aln_pos[(size_t)u * M_out + r] = r;
+        }
+        g_last_msa.em_delta1 = em_d1; g_last_msa.em_eps1 = em_e1;
+        g_last_msa.em_delta2 = em_d2; g_last_msa.em_eps2 = em_e2;
+        g_last_msa.mean_beta_ka = 1.0f; g_last_msa.rejected_rearr_frac = 0.0f;
+        return 0;
+    }
+
+    // Step 3: Build CTMC mid-divergence ratio matrices (exact CTMC MI inversion) & Match-state profiles
+    CTMCEigen m_seq, m_3di;
+    m_seq.S = A_dim;
+    m_seq.pi.assign(pi_seq, pi_seq + A_dim);
+    m_seq.evals.assign(ev_seq, ev_seq + A_dim);
+    m_seq.U.assign(U_seq, U_seq + A_dim * A_dim);
+    m_seq.Uinv.assign(Uinv_seq, Uinv_seq + A_dim * A_dim);
+    double t_near = 0.5, t_far = 1.5;
+    ctmc_mi_quadrature_nodes(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq, t_near, t_far);
+    double t_mid = (A_dim == 4) ? (0.5 * t_near) : t_near;
+    std::vector<float> M_seq_mid, M_3di_mid;
+    compute_M_ratio(m_seq, t_mid, M_seq_mid);
+    const bool use_3di = (q3di_flat != nullptr && pi_3di != nullptr && w_3di > 0.0f);
+    if (use_3di) {
+        m_3di.S = 20;
+        m_3di.pi.assign(pi_3di, pi_3di + 20);
+        m_3di.evals.assign(ev_3di, ev_3di + 20);
+        m_3di.U.assign(U_3di, U_3di + 400);
+        m_3di.Uinv.assign(Uinv_3di, Uinv_3di + 400);
+        compute_M_ratio(m_3di, rho_3di * t_mid, M_3di_mid);
+    }
+    const bool use_emb = ((zperp_f32 != nullptr || zperp_f16 != nullptr) && D_emb > 0 && w_emb > 0.0f);
+    const bool use_pssm = (qpssm_flat != nullptr && w_pssm > 0.0f && A_dim == 20);
+
+    // Precompute Match-state profiles:
+    //   S_aa_prof[m, a] = w_seq * log(max(sum_b P_aa[m,b] * M_seq_mid[b,a], 1e-6))
+    //   S_3di_prof[m, s] = w_3di * log(max(sum_b P_3di[m,b] * M_3di_mid[b,s], 1e-6))  (pre-mixed with M_3di_mid!)
+    //   Z_emb_prof[m, d] = unit-normalized weighted mean embedding vector
+    //   P_pssm_prof[m, a] = normalized weighted mean PSSM distribution
+    std::vector<float> S_aa_prof((size_t)M_m * A_dim, 0.0f);
+    std::vector<float> M3_prof(use_3di ? (size_t)M_m * 20 : 0, 0.0f); // M3_prof[m, s] = sum_a P_3di[m, a] * M_3di_mid[a, s]
+    std::vector<float> Z_emb_prof(use_emb ? (size_t)M_m * D_emb : 0, 0.0f);
+    std::vector<float> P_pssm_prof(use_pssm ? (size_t)M_m * 20 : 0, 0.0f);
+    std::vector<float> match_gamma(M_m, 1.0f);
+
+    #pragma omp parallel for schedule(static)
+    for (int m = 0; m < M_m; ++m) {
+        int c = match_cols[m];
+        if (core_col_gamma) match_gamma[m] = core_col_gamma[c];
+        double p_aa[32] = {0.0};
+        double p_3d[20] = {0.0};
+        double p_ps[20] = {0.0};
+        double w_aa = 0.0, w_3 = 0.0, w_p = 0.0;
+        std::vector<double> zacc(use_emb ? D_emb : 0, 0.0);
+        for (int k = 0; k < K_core; ++k) {
+            int r = core_pos[(size_t)k * M_B + c];
+            if (r < 0) continue;
+            int u = core_ids[k];
+            int64_t gidx = offsets[u] + r;
+            double wk = c_w[k];
+            uint8_t a = aa_flat[gidx];
+            if (a < A_dim) { p_aa[a] += wk; w_aa += wk; }
+            if (use_3di) {
+                const float* q = q3di_flat + (size_t)gidx * 20;
+                for (int s = 0; s < 20; ++s) p_3d[s] += wk * (double)q[s];
+                w_3 += wk;
+            }
+            if (use_pssm) {
+                const float* qp = qpssm_flat + (size_t)gidx * 20;
+                for (int s = 0; s < 20; ++s) p_ps[s] += wk * (double)qp[s];
+                w_p += wk;
+            }
+            if (use_emb) {
+                if (zperp_f32) {
+                    const float* zv = zperp_f32 + (size_t)gidx * D_emb;
+                    for (int d = 0; d < D_emb; ++d) zacc[d] += wk * (double)zv[d];
+                } else {
+                    const uint16_t* zv = zperp_f16 + (size_t)gidx * D_emb;
+                    for (int d = 0; d < D_emb; ++d) zacc[d] += wk * (double)fp16_to_f32(zv[d]);
+                }
+            }
+        }
+        // Pseudocount 0.01 * pi_seq prevents zero probabilities on small-diversity columns
+        double inv_aa = (w_aa > 1e-12) ? (1.0 / (w_aa + 0.01)) : 0.0;
+        for (int a = 0; a < A_dim; ++a) p_aa[a] = (w_aa > 1e-12) ? ((p_aa[a] + 0.01 * pi_seq[a]) * inv_aa) : pi_seq[a];
+        float* saa = S_aa_prof.data() + (size_t)m * A_dim;
+        for (int b = 0; b < A_dim; ++b) {
+            double acc = 0.0;
+            for (int a = 0; a < A_dim; ++a) acc += p_aa[a] * (double)M_seq_mid[(size_t)a * A_dim + b];
+            saa[b] = w_seq * (float)std::log(std::max(acc, 1e-6));
+        }
+        if (use_3di) {
+            double inv_3 = (w_3 > 1e-12) ? (1.0 / w_3) : 0.0;
+            for (int s = 0; s < 20; ++s) p_3d[s] = (w_3 > 1e-12) ? (p_3d[s] * inv_3) : pi_3di[s];
+            float* m3p = M3_prof.data() + (size_t)m * 20;
+            for (int b = 0; b < 20; ++b) {
+                double acc = 0.0;
+                for (int a = 0; a < 20; ++a) acc += p_3d[a] * (double)M_3di_mid[(size_t)a * 20 + b];
+                m3p[b] = (float)acc;
+            }
+        }
+        if (use_pssm) {
+            double inv_p = (w_p > 1e-12) ? (1.0 / w_p) : 0.0;
+            float* pp = P_pssm_prof.data() + (size_t)m * 20;
+            for (int s = 0; s < 20; ++s) pp[s] = (float)((w_p > 1e-12) ? (p_ps[s] * inv_p) : pi_seq[s]);
+        }
+        if (use_emb) {
+            double n2 = 0.0;
+            for (int d = 0; d < D_emb; ++d) n2 += zacc[d] * zacc[d];
+            double invn = (n2 > 1e-12) ? (1.0 / std::sqrt(n2)) : 0.0;
+            float* zp = Z_emb_prof.data() + (size_t)m * D_emb;
+            for (int d = 0; d < D_emb; ++d) zp[d] = (float)(zacc[d] * invn);
+        }
+    }
+
+    // Step 4: Exact Plan-7 position-specific bi-affine transition log-probabilities (empirical-Bayes from K_core backbone!)
+    const float d1 = std::clamp(em_d1, 1e-5f, 0.24f);
+    const float d2 = std::clamp(em_d2, 1e-6f, 0.12f);
+    const float e1 = std::clamp(em_e1, 0.02f, 0.985f);
+    const float e2 = std::clamp(em_e2, 0.50f, 0.995f);
+    const float le1 = std::log(e1), l1me1 = std::log(1.0f - e1);
+    const float le2 = std::log(e2), l1me2 = std::log(1.0f - e2);
+    static constexpr float NINF = -1e28f;
+
+    // Estimate weighted backbone insertion-open frequency at each inter-match gap m in [0..M_m]
+    // and deletion-open frequency at each Match state m in [0..M_m-1] (Dirichlet prior pseudocount 1/sqrt(K_core))
+    std::vector<float> ld1_ins(M_m + 1), ld2_ins(M_m + 1), ld1_del(M_m), ld2_del(M_m), lmm_pos(M_m + 1);
+    {
+        std::vector<double> w_ins_bk(M_m + 1, 0.0), w_del_bk(M_m, 0.0);
+        for (int k = 0; k < K_core; ++k) {
+            double wk = c_w[k];
+            int prev_r = -1;
+            int u = core_ids[k];
+            int Lu_k = lens[u];
+            for (int m = 0; m < M_m; ++m) {
+                int r = core_pos[(size_t)k * M_B + match_cols[m]];
+                if (r < 0) {
+                    w_del_bk[m] += wk;
+                } else {
+                    if (prev_r >= 0 && r > prev_r + 1) w_ins_bk[m] += wk;
+                    else if (prev_r < 0 && r > 0) w_ins_bk[0] += wk;
+                    prev_r = r;
+                }
+            }
+            if (prev_r >= 0 && prev_r + 1 < Lu_k) w_ins_bk[M_m] += wk;
+        }
+        // Dirichlet prior strength alpha_0 = 1/sqrt(K_core) centered at family-fitted (d1, d2):
+        // conserved helix/strand gaps (w_ins=0) drop cleanly to ~d1/8, while real variable loops stay high!
+        const double alpha0 = 1.0 / std::sqrt((double)std::max(1, K_core));
+        for (int m = 0; m <= M_m; ++m) {
+            double pi1 = std::clamp((w_ins_bk[m] + alpha0 * d1) / (1.0 + alpha0), 1e-5, 0.45);
+            double pi2 = std::clamp(pi1 * (d2 / std::max(d1, 1e-5f)), 1e-6, 0.20);
+            ld1_ins[m] = (float)std::log(pi1);
+            ld2_ins[m] = (float)std::log(pi2);
+            double pd1 = (m < M_m) ? std::clamp((w_del_bk[m] + alpha0 * d1) / (1.0 + alpha0), 1e-5, 0.45) : d1;
+            double pd2 = std::clamp(pd1 * (d2 / std::max(d1, 1e-5f)), 1e-6, 0.20);
+            if (m < M_m) { ld1_del[m] = (float)std::log(pd1); ld2_del[m] = (float)std::log(pd2); }
+            lmm_pos[m] = (float)std::log(std::max(0.05, 1.0 - (pi1 + pi2 + pd1 + pd2)));
+        }
+    }
+
+
+    // Per-sequence alignment results: match_res[u][m] (-1 if deleted), ins_buf[u][m] (insertions before match m; m=M_m is C-term)
+    std::vector<std::vector<int>> match_res(N);
+    std::vector<std::vector<std::vector<int>>> ins_buf(N);
+
+    #pragma omp parallel for schedule(dynamic, 4)
+    for (int u = 0; u < N; ++u) {
+        match_res[u].assign(M_m, -1);
+        ins_buf[u].resize(M_m + 1);
+        const int Lu = lens[u];
+        if (Lu <= 0) continue;
+
+
+        const int64_t su = offsets[u];
+        // Pre-unpack FP16 embeddings for sequence u once if needed
+        std::vector<float> zu_buf;
+        const float* zu_ptr = nullptr;
+        if (use_emb) {
+            if (zperp_f32) {
+                zu_ptr = zperp_f32 + (size_t)su * D_emb;
+            } else {
+                zu_buf.resize((size_t)Lu * D_emb);
+                const uint16_t* src16 = zperp_f16 + (size_t)su * D_emb;
+                for (size_t i = 0; i < zu_buf.size(); ++i) zu_buf[i] = fp16_to_f32(src16[i]);
+                zu_ptr = zu_buf.data();
+            }
+        }
+
+        // Compute M_m x Lu structural log-odds matrix S[m, r] with exact EBA z-scoring on CladonESM35 embeddings!
+        std::vector<float> S((size_t)M_m * (size_t)Lu, 0.0f);
+        std::vector<float> D_emb_mat;
+        if (use_emb) {
+            D_emb_mat.resize((size_t)M_m * (size_t)Lu, 0.0f);
+            std::vector<double> rsum(M_m, 0.0), rsq(M_m, 0.0), csum(Lu, 0.0), csq(Lu, 0.0);
+            for (int m = 0; m < M_m; ++m) {
+                const float* zm = Z_emb_prof.data() + (size_t)m * D_emb;
+                float* drow = D_emb_mat.data() + (size_t)m * Lu;
+                for (int r = 0; r < Lu; ++r) {
+                    const float* zr = zu_ptr + (size_t)r * D_emb;
+                    float dot = 0.0f;
+                    #pragma omp simd reduction(+:dot)
+                    for (int d = 0; d < D_emb; ++d) dot += zm[d] * zr[d];
+                    drow[r] = dot;
+                    rsum[m] += dot; rsq[m] += (double)dot * dot;
+                    csum[r] += dot; csq[r] += (double)dot * dot;
+                }
+            }
+            std::vector<float> rmu(M_m), rinv(M_m), cmu(Lu), cinv(Lu);
+            for (int m = 0; m < M_m; ++m) {
+                double mu = rsum[m] / std::max(1, Lu);
+                double vr = std::max(1e-6, rsq[m] / std::max(1, Lu) - mu * mu);
+                rmu[m] = (float)mu; rinv[m] = (float)(1.0 / std::sqrt(vr));
+            }
+            for (int r = 0; r < Lu; ++r) {
+                double mu = csum[r] / std::max(1, M_m);
+                double vr = std::max(1e-6, csq[r] / std::max(1, M_m) - mu * mu);
+                cmu[r] = (float)mu; cinv[r] = (float)(1.0 / std::sqrt(vr));
+            }
+            for (int m = 0; m < M_m; ++m) {
+                float* drow = D_emb_mat.data() + (size_t)m * Lu;
+                float rm = rmu[m], ri = rinv[m];
+                for (int r = 0; r < Lu; ++r) {
+                    float v = drow[r];
+                    drow[r] = 0.5f * ((v - rm) * ri + (v - cmu[r]) * cinv[r]) - 0.5f;
+                }
+            }
+        }
+        for (int m = 0; m < M_m; ++m) {
+            float* srow = S.data() + (size_t)m * Lu;
+            const float* saa = S_aa_prof.data() + (size_t)m * A_dim;
+            const float* m3p = use_3di ? (M3_prof.data() + (size_t)m * 20) : nullptr;
+            const float* pp  = use_pssm ? (P_pssm_prof.data() + (size_t)m * 20) : nullptr;
+            const float* erow = use_emb ? (D_emb_mat.data() + (size_t)m * Lu) : nullptr;
+            for (int r = 0; r < Lu; ++r) {
+                uint8_t a = aa_flat[su + r];
+                float sc = (a < A_dim) ? saa[a] : 0.0f;
+                if (m3p) {
+                    const float* qr = q3di_flat + (size_t)(su + r) * 20;
+                    float d3 = 0.0f;
+                    #pragma omp simd reduction(+:d3)
+                    for (int s = 0; s < 20; ++s) d3 += m3p[s] * qr[s];
+                    sc += w_3di * std::log(std::max(d3, 1e-6f));
+                }
+                if (pp) {
+                    const float* qpr = qpssm_flat + (size_t)(su + r) * 20;
+                    float dp = 0.0f;
+                    #pragma omp simd reduction(+:dp)
+                    for (int s = 0; s < 20; ++s) dp += pp[s] * qpr[s] / std::max((float)pi_seq[s], 1e-6f);
+                    sc += w_pssm * std::log(std::max(dp, 1e-6f));
+                }
+                if (erow) sc += w_emb * erow[r];
+                srow[r] = sc;
+            }
+        }
+
+        // Exact Karlin-Altschul beta scaling (E_off[exp(beta * S)] = 1 -> true nats matching EM gap transitions!)
+        std::vector<double> ka_samp;
+        ka_samp.reserve(2048);
+        int sm = std::max(1, M_m / 48), sr = std::max(1, Lu / 48);
+        for (int m = 0; m < M_m; m += sm) {
+            const float* srow = S.data() + (size_t)m * Lu;
+            for (int r = 0; r < Lu; r += sr) {
+                float rel = std::fabs((float)m / std::max(1, M_m) - (float)r / std::max(1, Lu));
+                if (M_m <= 20 || Lu <= 20 || rel > 0.08f) ka_samp.push_back((double)srow[r]);
+            }
+        }
+        float beta_u = ka_samp.size() >= 16 ? solve_ka_beta_from_sample(ka_samp) : 1.0f;
+        for (float& v : S) v *= beta_u;
+
+        // Exact 5-state bi-affine Gotoh/Viterbi DP (M = match, I1/I2 = delete in query [advance m], D1/D2 = insert in query [advance r])
+        const size_t cells = (size_t)M_m * (size_t)Lu;
+        std::vector<uint8_t> tbM(cells, 0), tbI1(cells, 0), tbD1(cells, 0), tbI2(cells, 0), tbD2(cells, 0);
+        std::vector<float> pM(Lu + 1, NINF), pI1(Lu + 1, NINF), pD1(Lu + 1, NINF), pI2(Lu + 1, NINF), pD2(Lu + 1, NINF);
+        std::vector<float> cM(Lu + 1, NINF), cI1(Lu + 1, NINF), cD1(Lu + 1, NINF), cI2(Lu + 1, NINF), cD2(Lu + 1, NINF);
+        pM[0] = 0.0f;
+        for (int j = 1; j <= Lu; ++j) { pD1[j] = ld1_ins[0] + le1 * (j - 1); pD2[j] = ld2_ins[0] + le2 * (j - 1); }
+
+        for (int i = 1; i <= M_m; ++i) {
+            const float lmm_i = lmm_pos[i - 1];
+            const float ldel1 = ld1_del[i - 1], ldel2 = ld2_del[i - 1];
+            const float lins1 = ld1_ins[i],     lins2 = ld2_ins[i];
+            cM[0] = NINF;
+            cI1[0] = (i == 1) ? ldel1 : (pI1[0] + le1);
+            cI2[0] = (i == 1) ? ldel2 : (pI2[0] + le2);
+            cD1[0] = cD2[0] = NINF;
+            const float* srow = S.data() + (size_t)(i - 1) * Lu;
+            size_t roff = (size_t)(i - 1) * Lu;
+            for (int j = 1; j <= Lu; ++j) {
+                size_t idx = roff + (size_t)(j - 1);
+                float v0 = pM[j - 1] + lmm_i; uint8_t stm = 0;
+                float v1 = pI1[j - 1] + l1me1; if (v1 > v0) { v0 = v1; stm = 1; }
+                float v2 = pD1[j - 1] + l1me1; if (v2 > v0) { v0 = v2; stm = 2; }
+                float v3 = pI2[j - 1] + l1me2; if (v3 > v0) { v0 = v3; stm = 3; }
+                float v4 = pD2[j - 1] + l1me2; if (v4 > v0) { v0 = v4; stm = 4; }
+                cM[j] = v0 + srow[j - 1]; tbM[idx] = stm;
+
+                float im1 = pM[j] + ldel1, ii1 = pI1[j] + le1;
+                if (im1 >= ii1) { cI1[j] = im1; tbI1[idx] = 0; } else { cI1[j] = ii1; tbI1[idx] = 1; }
+                float im2 = pM[j] + ldel2, ii2 = pI2[j] + le2;
+                if (im2 >= ii2) { cI2[j] = im2; tbI2[idx] = 0; } else { cI2[j] = ii2; tbI2[idx] = 3; }
+
+                float dm1 = cM[j - 1] + lins1, dd1 = cD1[j - 1] + le1;
+                if (dm1 >= dd1) { cD1[j] = dm1; tbD1[idx] = 0; } else { cD1[j] = dd1; tbD1[idx] = 2; }
+                float dm2 = cM[j - 1] + lins2, dd2 = cD2[j - 1] + le2;
+                if (dm2 >= dd2) { cD2[j] = dm2; tbD2[idx] = 0; } else { cD2[j] = dd2; tbD2[idx] = 4; }
+            }
+            std::swap(pM, cM); std::swap(pI1, cI1); std::swap(pD1, cD1); std::swap(pI2, cI2); std::swap(pD2, cD2);
+        }
+
+        // Backtrack matched residues and inter-match insertions
+        int ci = M_m, cj = Lu;
+        float best_end = pM[Lu]; int st = 0;
+        if (pI1[Lu] > best_end) { best_end = pI1[Lu]; st = 1; }
+        if (pD1[Lu] > best_end) { best_end = pD1[Lu]; st = 2; }
+        if (pI2[Lu] > best_end) { best_end = pI2[Lu]; st = 3; }
+        if (pD2[Lu] > best_end) { best_end = pD2[Lu]; st = 4; }
+        while (ci > 0 && cj > 0) {
+            size_t idx = (size_t)(ci - 1) * Lu + (size_t)(cj - 1);
+            if (st == 0) {
+                match_res[u][ci - 1] = cj - 1;
+                st = tbM[idx]; ci--; cj--;
+            } else if (st == 1) {
+                st = tbI1[idx]; ci--;
+            } else if (st == 2) {
+                ins_buf[u][ci].push_back(cj - 1);
+                st = tbD1[idx]; cj--;
+            } else if (st == 3) {
+                st = tbI2[idx]; ci--;
+            } else {
+                ins_buf[u][ci].push_back(cj - 1);
+                st = tbD2[idx]; cj--;
+            }
+        }
+        while (cj > 0) { ins_buf[u][0].push_back(cj - 1); cj--; }
+        for (int m = 0; m <= M_m; ++m) {
+            if (ins_buf[u][m].size() > 1) std::reverse(ins_buf[u][m].begin(), ins_buf[u][m].end());
+        }
+    }
+
+    // Step 5: Deterministic O(N * M_out) Plan-7 assembly (left-packed inter-match Insert columns!)
+    std::vector<int> w_ins(M_m + 1, 0);
+    for (int u = 0; u < N; ++u) {
+        for (int m = 0; m <= M_m; ++m) {
+            int k = (int)ins_buf[u][m].size();
+            if (k > w_ins[m]) w_ins[m] = k;
+        }
+    }
+    std::vector<int> ins_off(M_m + 1, 0), match_off(M_m, 0);
+    int M_out = 0;
+    for (int m = 0; m < M_m; ++m) {
+        ins_off[m] = M_out;
+        M_out += w_ins[m];
+        match_off[m] = M_out;
+        M_out += 1;
+    }
+    ins_off[M_m] = M_out;
+    M_out += w_ins[M_m];
+
+    g_last_msa = LastMSAResult{};
+        g_last_msa.N = N;
+    g_last_msa.M = M_out;
+    g_last_msa.aln_pos.assign((size_t)N * (size_t)M_out, -1);
+    g_last_msa.col_gamma.assign(M_out, 0.0f);
+    for (int m = 0; m < M_m; ++m) g_last_msa.col_gamma[match_off[m]] = match_gamma[m];
+
+    int32_t* out_pos_base = g_last_msa.aln_pos.data();
+    #pragma omp parallel for schedule(static)
+    for (int u = 0; u < N; ++u) {
+        int32_t* row = out_pos_base + (size_t)u * (size_t)M_out;
+        for (int m = 0; m < M_m; ++m) {
+            int io = ins_off[m];
+            const auto& ib = ins_buf[u][m];
+            for (size_t t = 0; t < ib.size(); ++t) row[io + (int)t] = ib[t];
+            row[match_off[m]] = match_res[u][m];
+        }
+        int io_end = ins_off[M_m];
+        const auto& ib_end = ins_buf[u][M_m];
+        for (size_t t = 0; t < ib_end.size(); ++t) row[io_end + (int)t] = ib_end[t];
+    }
+
+    g_last_msa.em_delta1 = em_d1; g_last_msa.em_eps1 = em_e1;
+    g_last_msa.em_delta2 = em_d2; g_last_msa.em_eps2 = em_e2;
+    g_last_msa.mean_beta_ka = 1.0f; g_last_msa.rejected_rearr_frac = 0.0f;
+    return 0;
+}
+
 int cladon_msa_get_dims(int* out_N, int* out_M, float* out_stats6) {
     *out_N = g_last_msa.N;
     *out_M = g_last_msa.M;
@@ -1926,17 +2436,25 @@ int cladon_infer_tree(
         }
     }
 
-    bool use_cat8 = (large_n && !col_rate_cls.empty() && !(use_c20_model && S_dim == 20 && c20_pi && col_struct_cls));
-    eng.R = use_cat8 ? 1 : (large_n ? 2 : 4);
-    eng.has_cat8 = use_cat8;
-    if (use_cat8) eng.cat8_rates = cat8_rates;
-    PhyloMLEngine::make_gamma4_rates(alpha_init, eng.cat_rates, eng.cat_weights, eng.R);
+    // Compute site-pattern count P first so full-tree working-set budget (pml_tree_bytes <= 1,536 MiB)
+    // is checked BEFORE setting eng.R = 4 vs Gamma2 (R = 2) or CAT20 (R = 1) on over-budget matrices.
+    const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
+    const size_t pml_mat_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * (size_t)S_dim * sizeof(double);
+    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 2500 &&
+                             (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (48ULL << 20));
+    bool use_cat8 = (!pre_pathml && large_n && !col_rate_cls.empty() && !has_c20_req);
     eng.setup_patterns(
         N, M, S_dim, aln, col_gamma,
         (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
         use_cat8 ? col_rate_cls.data() : nullptr
     );
     if (!use_indel_model) eng.has_aux_indel = false;
+    const size_t pml_tree_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * ((size_t)eng.P + (size_t)S_dim) * sizeof(double);
+    const bool may_pathml = (pre_pathml && !eng.has_aux_indel && pml_tree_bytes <= (1536ULL << 20));
+    eng.R = may_pathml ? 4 : (use_cat8 ? 1 : (large_n ? 2 : 4));
+    eng.has_cat8 = use_cat8;
+    if (use_cat8) eng.cat8_rates = cat8_rates;
+    PhyloMLEngine::make_gamma4_rates(alpha_init, eng.cat_rates, eng.cat_weights, eng.R);
 
     if (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls) {
         eng.has_c20 = true;
@@ -1977,6 +2495,43 @@ int cladon_infer_tree(
         load_cand(best_cid);
         eng.invalidate_all();
     }
+    // Boost-free PathML Gamma4 search gated by N <= 2,500 and full-tree FP64 working set <= 1,536 MiB
+    // (covers up to N = 2,500 DNA/protein within memory budget; larger matrices use FP32/CAT20 megascale).
+    const bool run_pathml = (may_pathml && !eng.has_c20 && !eng.has_aux_indel && eng.R == 4);
+    if (run_pathml) {
+        if (N > 128 && N <= 1200) {
+            bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 8, alpha_init);
+        }
+        double pml_ll = 0.0, pml_alpha = 1.0;
+        int pml_nni = 0, pml_spr = 0;
+        CTMCEigen pml_eig = eng.model;
+        if (S_dim == 4) {
+            cladon::pathml::run_pathml_tree<4>(T, N, M, aln, eng.model, 1.0, pml_ll, pml_alpha, pml_nni, pml_spr, pml_eig);
+        } else {
+            cladon::pathml::run_pathml_tree<20>(T, N, M, aln, eng.model, 1.0, pml_ll, pml_alpha, pml_nni, pml_spr, pml_eig);
+        }
+        eng.model = pml_eig;
+        PhyloMLEngine::make_gamma4_rates(pml_alpha, eng.cat_rates, eng.cat_weights, eng.R);
+        eng.invalidate_all();
+        double final_ll = pml_ll;
+        double c_hac = 1.0;
+        g_last_phylo = LastPhyloResult{};
+        g_last_phylo.newick = T.to_newick(names, collapse_polytomies != 0, min_support_collapse);
+        g_last_phylo.loglik = final_ll;
+        g_last_phylo.c_hac = c_hac;
+        g_last_phylo.gamma_alpha = pml_alpha;
+        g_last_phylo.mu_indel = 0.0;
+        g_last_phylo.n_nni = pml_nni;
+        g_last_phylo.n_spr = pml_spr;
+        g_last_phylo.used_c20 = 0;
+        g_last_phylo.used_indel = 0;
+        g_last_phylo.best_model_idx = best_cid;
+        g_last_phylo.used_pathml = 1;
+        g_last_phylo.used_R = 4;
+        if (stage_fp) std::fclose(stage_fp);
+        return 0;
+    }
+
     if (N > 128 && N <= 1200) {
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 10, alpha_init);
         eng.invalidate_all();
@@ -2134,10 +2689,13 @@ int cladon_infer_tree(
         double lo = std::log(std::max(0.12, best_alpha * 0.4));
         double hi = std::log(std::min(12.0, best_alpha * 2.5));
         constexpr double GR = 0.6180339887498949;
+        double best_a_mon = best_alpha, best_ll_mon = cur_ll;
         auto eval_a = [&](double la) -> double {
             PhyloMLEngine::make_gamma4_rates(std::exp(la), eng.cat_rates, eng.cat_weights, eng.R);
             eng.invalidate_all();
-            return eng.edge_loglik(T, 0, T.edges[0].length);
+            double v = eng.edge_loglik(T, 0, T.edges[0].length);
+            if (v > best_ll_mon) { best_ll_mon = v; best_a_mon = std::exp(la); }
+            return v;
         };
         double x1 = hi - GR * (hi - lo), x2 = lo + GR * (hi - lo);
         double f1 = eval_a(x1), f2 = eval_a(x2);
@@ -2145,7 +2703,8 @@ int cladon_infer_tree(
             if (f1 > f2) { hi = x2; x2 = x1; f2 = f1; x1 = hi - GR * (hi - lo); f1 = eval_a(x1); }
             else         { lo = x1; x1 = x2; f1 = f2; x2 = lo + GR * (hi - lo); f2 = eval_a(x2); }
         }
-        best_alpha = std::exp(0.5 * (lo + hi));
+        eval_a(0.5 * (lo + hi));
+        best_alpha = best_a_mon;
         PhyloMLEngine::make_gamma4_rates(best_alpha, eng.cat_rates, eng.cat_weights, eng.R);
         eng.invalidate_all();
         if (S_dim == 4 && !eng.has_c20 && (tot_nni > 0 || tot_spr > 0)) {
@@ -2166,23 +2725,27 @@ int cladon_infer_tree(
     g_last_phylo.n_spr = tot_spr;
     g_last_phylo.used_c20 = eng.has_c20 ? 1 : 0;
     g_last_phylo.used_indel = eng.has_aux_indel ? 1 : 0;
+    g_last_phylo.used_pathml = 0;
+    g_last_phylo.used_R = eng.R;
     if (stage_fp) { log_stage("support_and_done", cur_ll, tot_nni, tot_spr); std::fclose(stage_fp); }
     return 0;
 }
 
-const char* cladon_phylo_get_newick(double* out_stats4, int* out_counts5) {
+const char* cladon_phylo_get_newick(double* out_stats4, int* out_counts7) {
     if (out_stats4) {
         out_stats4[0] = g_last_phylo.loglik;
         out_stats4[1] = g_last_phylo.c_hac;
         out_stats4[2] = g_last_phylo.gamma_alpha;
         out_stats4[3] = g_last_phylo.mu_indel;
     }
-    if (out_counts5) {
-        out_counts5[0] = g_last_phylo.n_nni;
-        out_counts5[1] = g_last_phylo.n_spr;
-        out_counts5[2] = g_last_phylo.used_c20;
-        out_counts5[3] = g_last_phylo.used_indel;
-        out_counts5[4] = g_last_phylo.best_model_idx;
+    if (out_counts7) {
+        out_counts7[0] = g_last_phylo.n_nni;
+        out_counts7[1] = g_last_phylo.n_spr;
+        out_counts7[2] = g_last_phylo.used_c20;
+        out_counts7[3] = g_last_phylo.used_indel;
+        out_counts7[4] = g_last_phylo.best_model_idx;
+        out_counts7[5] = g_last_phylo.used_pathml;
+        out_counts7[6] = g_last_phylo.used_R;
     }
     g_ret_str = g_last_phylo.newick;
     return g_ret_str.c_str();

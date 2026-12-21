@@ -6,27 +6,27 @@ https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **Structure-aware multiple sequence alignment and maximum-likelihood phylogenetic tree inference with no dataset-specific tuning.**
 
-*Current release: v1.4.0 (canonical LG/C20 tables, calibrated RELL range-aLRT support, exact column/strand symmetry, iterative O(N) Newick, and self-widening ML-SPR; v1.4.0 open tables appear below, while earlier internal panels, figure plates, and the paper PDF are retained from v1.2.0/v1.1.0).*
+*Current release: v1.5.0 (Plan-7 Match-State Structural Profile-HMM for N > 256, Boost-free PathML phylogeny engine with 4-branch path-conditional SPR and 5-branch quartet RELL support, and merged gzip/PathLike FASTA support; v1.5.0 open tables appear below, while earlier internal panels, figure plates, and the paper PDF are retained from v1.2.0/v1.1.0).*
 
 CLADON aligns protein, DNA, RNA and coding sequences and infers maximum-likelihood trees in one C++20/OpenMP engine, with optional PyTorch CUDA acceleration.
 
-For proteins it combines amino-acid substitutions (LG), predicted 3Di structural states, evolutionary profiles and protein-language-model embeddings from a bundled 33.5M-parameter encoder (`CladonESM35`). A Pair-HMM, consistency diffusion and tree-guided refinement turn these signals into one alignment.
+For proteins it combines amino-acid substitutions (LG), predicted 3Di structural states, evolutionary profiles and protein-language-model embeddings from a bundled 33.5M-parameter encoder (`CladonESM35`). A Pair-HMM, consistency diffusion, Plan-7 Match-State projection (for N > 256), and tree-guided refinement turn these signals into one alignment.
 
-- **Twilight-zone alignment:** 0.8012 SP / 0.5804 TC on BAliBASE 3 RV11 (< 20% identity), 0.8588 / 0.7478 on HOMSTRAD, 0.7492 / 0.5769 on held-out SABRE, 0.9342 / 0.8657 on OXBench, and 0.8956 / 0.7593 on BAliBASE-DNA (`auto`, 6-frame ORF).
-- **Large-N scaling:** associative hub-frame consistency lifts synthetic N = 2,000 `BB11005` core SP from 0.2740 to 0.6814 (TC 0.2955) and N = 5,000 `BB11030` from 0.2890 to 0.8935 (TC 0.7536) at roughly 2× the speed; lazy seriation cuts 30,000-nt viral genome peak RAM from 0.949 GB to 0.172 GB (5.5× less).
-- **Large trees:** `sim_1000taxa` nRF improves to 0.0812 (ahead of FastTree2 0.0843 and VeryFastTree 0.0843) and `sim_10000taxa` to 0.0861 in 0.59 GB RAM; `v1.4.0` also improves all 11 open empirical matrices over `v1.2.4` (mean +806.5 LL; see [Known issues](#known-issues) and [Independent Sealed Evaluation](#independent-sealed-evaluation-v140-vs-v124-aggregate-only)).
-- **Calibrated forward homology test:** reuses already-encoded forward residue-level features (zero extra encoder passes) with 2D Legendre positional detrending and canonical SHA-256-ordered pairing, yielding 1/100 (1.0%) false positives on out-of-sample i.i.d. random proteins with `cpp_lite` and 2/80 (2.5%) with `CladonESM35` at α = 0.01.
-- **Direct 3Di input and incremental `--add`:** accepts experimental or AlphaFold Foldseek 3Di strings via `struct_3di` and adds new sequences onto existing alignments without altering existing column homology.
-- **Order-invariant:** byte-identical alignments and Newick trees regardless of input FASTA order.
+- **Twilight-zone & large-N protein alignment:** 0.8012 SP / 0.5804 TC on BAliBASE 3 RV11 (< 20% identity), 0.8588 / 0.7478 on HOMSTRAD, 0.8999 SP on Balifam 100, and **0.8922 SP / 0.6529 TC at 2.66x width on Balifam 1000** (+10.04 pp SP, +17.60 pp TC, 4.2x narrower, and 5.9x faster than v1.4.0).
+- **Fast ML phylogenies:** Boost-free PathML beats v1.4.0 on all 11/11 open empirical matrices (4.0x–34.9x faster; `dna_994` drops from 1,314.5 s to 76.9 s and beats RAxML-NG +FC+G4), beats FastTree2 by +1,898.7 LL on SILVA 138.2 M=1,200 (+3,013.3 LL vs. v1.4.0) and +1,886.2 LL on M=1,891 (+6,911.7 LL vs. v1.4.0), and holds exact parity at N = 4,000 and 10,000 taxa.
+- **Calibrated 5-branch quartet support:** exact 5-branch quartet optimization with max-minus-min RELL cuts star-tree false splits to 4–5/580 (0.69–0.86%), 0/145 on finite-branch stars, 0/125 unplanted splits on hard polytomies (20/20 true clades kept), 0.00–0.13% across 20 draws of N = 160/256 i.i.d. DNA, and 0/157 on paired P160 (vs. 17/157 in v1.4.0).
+- **Calibrated NaN-free forward homology & gzip FASTA:** 4/100 on unrelated CATH folds with 0 NaNs even on short/excised domains, plus single-open `os.PathLike` and `.fa.gz` streaming support with lazy `gzip` import.
+- **Direct 3Di input, incremental `--add`, and exact invariance:** accepts Foldseek 3Di strings via `struct_3di`, adds new sequences without altering existing columns, and is byte-identical under row/column permutations and DNA reverse complement.
 
 
 ## Known issues
 
-- **Large-N MSA column expansion (deferred to v1.5.0):** Balifam 1000 width stays 11.23× (tail collapses: `PF00687` 0.159 SP at 44.1×, `PF00079` 0.260 at 32.6×, `PF02868` 0.261 at 30.6×; `PF00078` shifted −0.1005 SP under the −0.0022 mean). N = 1,024 random proteins expand 122.46× while reporting `homologous = False` and `homology_status = "no_homology_detected"`.
-- **Large-tree wall time and N > 2,000 path:** Self-widening ML-SPR (N <= 2,000) beats IQ-TREE3 `-fast` on 8/11 open matrices and ties 2, at 3×–17× longer runtime (`dna_994` 1314.5 s vs. 76.9 s in v1.2.4, 51.6 s IQ-fast, 45.0 s VeryFastTree). Above N = 2,000, DNA uses `Gamma2 + FP32 + 2-hop SPR` (SILVA N = 2,500: +886.5 LL vs. v1.2.4, trails FastTree2 −1,041.8 LL and VeryFastTree −700.8 LL).
-- **Support power tradeoff at >= 0.95:** Calibrated max-minus-min RELL keeps 0.6324 of true splits on 50 simulated 32-taxon trees (vs. 0.8496 in v1.2.4 and 0.660 for IQ-TREE `-alrt`, at 0.0000 FPR); `--collapse-polytomies` at 0.95 drops ~23–31% of true splits on held-out sets.
-- **6-frame short-ORF sensitivity:** Testing all 6 reading frames (union bound 6×) halves auto-ORF detection on short 360–450 nt coding families (`BAliBASE-DNA` `auto`: 98/141 vs. 105/141 ORFs, SP 0.8956 vs. 0.9014; use `alphabet="codon"` when coding strand is known).
-- **Directional vs. strand-symmetric modes:** Proteins, 3Di, and RNA (`alphabet="rna"`) are directional by design. Unstranded DNA MSA (`alphabet="dna"`), 6-frame coding DNA (`alphabet="auto"`), and DNA trees (`infer_tree`) are exact under reverse complement (0/741,588 differing pairs on 20 Rfam DNA families, 0 chars on 16.5 kb mitogenomes, RF 0 on 10/10 empirical DNA trees).
+- **Support recall at >= 0.95:** 5-branch max-minus-min RELL lowers simulated 32-taxon TPR@0.95 from 0.6324 to 0.5885 at 0.0000 FPR while eliminating v1.4.0's 10–12% false-split inflation on N = 160/256 DNA and protein stars.
+- **Short-alignment MLE on `sim_1000taxa`:** On 1,000 taxa × 200 aa sites, PathML finds a higher LG+G4 likelihood (-90,766.72 vs. v1.4.0 -90,770.30, true tree -90,799.86) with nRF 0.0893 vs. 0.0812 in v1.4.0 and 0.0843 for FastTree2 (peak RAM 1.53 vs. 0.58 GB).
+- **Phase 0 BIC stop on low-signal trees & SILVA wall time:** Phase 0 uses 1-branch BIC (0.5 * log(m)) because AIC (1.0) stalled >30 min on flat stars; this can leave low-signal trees slightly below v1.4.0 internal LL. SILVA 2,500 runs 177.4 s (M=1,200) / 774.6 s (M=1,891 vs. v1.4.0 92.5 s) vs. FastTree2 47.5 / 113.5 s.
+- **Balifam 1000 spread & structureless MSA width:** On Balifam 1000, 40 families gain >2 pp SP and 5 lose >2 pp (`PF00970`, `PF01371`); 34 gain >5 pp TC and 4 lose >5 pp (`PF01381`, `PF13378`). Random MSA width expands 2.87x–56.01x for N <= 256, dropping to 1.00x at N = 1,024 (smaller N > 256 draws can reach 1.80x–3.28x).
+- **6-frame short-ORF sensitivity:** Testing all 6 reading frames (6x union bound) reduces auto-ORF detection on short 360–450 nt coding families (`BAliBASE-DNA` `auto`: 98/141 ORFs, SP 0.8956; pass `alphabet="codon"` when the coding strand is known).
+- **Directional vs. strand-symmetric modes:** Proteins, 3Di, and RNA (`alphabet="rna"`) are directional by design. Unstranded DNA MSA (`alphabet="dna"`), 6-frame coding DNA (`alphabet="auto"`), and DNA trees (`infer_tree`) are exact under reverse complement (0/741,068 pairs on Rfam20 DNA, 0 chars on mtDNA, RF 0 on 10/10 DNA trees).
 
 ## Install and quick start
 
@@ -62,12 +62,12 @@ cladon run family.fasta --aln-out aligned.fasta --tree-out tree.nwk
 
 CPU only is fine: weights ship in the package, and the optional encoder module and PyTorch are imported lazily only when `CladonESM35` runs, keeping DNA, RNA, tree, and `cpp_lite` processes free of PyTorch.
 
-## What's new in v1.4.0
+## What's new in v1.5.0
 
-- **Canonical LG and C20 substitution tables:** Fixed 6 drifted Le & Gascuel (2008) exchangeabilities (`C-M`, `I-P`, `K-P`, `L-P`, `M-P`, `L-S`) and regenerated `Q_lg` and all 20 empirical 3Di-conditioned `c20` matrices (`<= 5e-5` LL parity vs. `IQ-TREE 3.1.4 -blfix`), guarded by permanent SHA-256 tests.
-- **Calibrated RELL range-aLRT branch support:** OpenMP pre-drawn bootstrap (`B = 1,112`; Vose-Alias multinomial for `M_eff <= 65,536`, Poisson/normal above; `~4.4 KB/pattern` RAM) cuts star-tree false splits from 217/580 (37.4%) to 18–21/580 (3.1–3.6%) and aligns `--collapse-polytomies` to 0.95 with 6-decimal formatting (`c_hac` retained at 1.0 for backwards compatibility).
-- **Exact order and strand symmetry:** Full-input `detect_alphabet` (handles `X`-masked DNA without breaking peptides or order invariance), 6-frame coding ORF detection, exact canonical-strand DNA alignment and phylogeny, strict weak orders across all comparators, and missing-data default gaps (`--indel` opt-in).
-- **Iterative `O(N)` Newick and deeper ML search:** Non-recursive Newick writer (safe on 2,500-tip combs under 512 KiB stack), Fitch-MP + BIONJ start selection, universal 2-hop `spr2_sweep`, self-widening lazy ML-SPR (`N <= 2,000`), `CAT20` full-tree refresh (`N > 2,000` proteins), and CTMC mutual-information quadrature (`I(t)/H(pi) = e^-1, e^-2`).
+- **Plan-7 Match-State Profile-HMM (N > 256):** Canonical medoid backbone (K_core = 64), Match rule (occ >= 0.50, col_gamma >= 0.05), and insert packing lift Balifam 1000 SP 0.7918 → 0.8922 (+10.04 pp), TC 0.4769 → 0.6529, 4.2x narrower (2.66x), and cut N = 1,024 random protein/DNA width to 1.00x while keeping Balifam 100 at 0.8999 SP.
+- **Boost-free PathML phylogeny engine:** Unified Gamma4 kernel (DNA <= 2,500, protein <= 1,966 within working-set budget) beats v1.4.0 on 11/11 open matrices at 4.0x–34.9x faster runtime (`dna_994` 1,314.5 → 76.9 s), beats FastTree2 by +1,898.7 LL on SILVA M=1,200 and +1,886.2 LL on M=1,891, and matches N = 4,000 and 10,000 taxa.
+- **5-branch quartet RELL support & legacy Newton:** Joint 5-branch quartet optimization plus polytomy guard cuts N = 160/256 i.i.d. DNA false splits to 0.00–0.13%, paired P160 17 → 0/157, finite stars to 0/145, and hard polytomies to 0/125 unplanted (20/20 planted kept); legacy Newton cuts P2048 44 → 29/2,045 and P2600 56 → 39/2,597.
+- **NaN-free homology, Gamma4 accuracy & gzip FASTA:** Guards NaN/Inf in block-null scoring (0 NaNs on 100 CATH folds), fixes high-alpha Gamma4 monotonicity (< 4e-5 vs. SciPy over 1e-4..1e8; 0 order violations), keeps Gamma2 on over-budget / `--indel` DNA above N = 2,000, and adds gzip/`os.PathLike` FASTA support (112 passed, 1 skipped).
 
 Full release notes: [CHANGELOG.md](CHANGELOG.md).
 
@@ -107,66 +107,67 @@ Strictly aggregate results on 13 executed datasets (12 independent held-out + 1 
 - **Protein MSA (2 suites: 1 held-out structural, 1 large-N scaling):** SP stays at parity (**0.8087** vs. 0.8090 in v1.2.4; +0.0470 vs. FAMSA2, +0.0581 vs. MAFFT `--auto`, +0.0736 vs. ClustalO), TC 0.6565 vs. 0.6589, mean column expansion 13.61× vs. 13.61× (large-N width rebuild queued for v1.5.0).
 - **Open null follow-up note:** On the independent evaluation draw, star-tree false splits drop from 217/580 to 7/580 (1.21%; 5-seed spread 7–10/580), and N = 2,048 drops to 3.52% (DNA) / 1.96% (protein). Two open follow-up items remain for v1.5.0: pure i.i.d. DNA (L = 200) showed 16/157 (10.19%) at N = 160 and 30/253 (11.86%) at N = 256 on single draws, and random N = 256 protein exceeded a 300 s timeout.
 
-### v1.4.0 Open Development Benchmark, Scale Tree, MSA, and Null Calibration
+### v1.5.0 Open Development Benchmark, Scale Tree, MSA, and Null Calibration
 
-Measured in fresh 8-core Linux containers (`OMP_NUM_THREADS=8`; peak child RAM via `/proc/self/status` `VmHWM`; protein MSA suites on 1× H100 GPU). These 11 empirical matrices are the open development tier (see the Independent Sealed Evaluation section above for v1.4.0 sealed results; the 94 × 270,580 matrix `prot_94` is omitted here).
+Measured in fresh 8-core Linux containers (`OMP_NUM_THREADS=8`; peak child RAM via `/proc/self/status` `VmHWM`; protein MSA suites on 1× H100 GPU with CUDA warmed up prior to timing). These 11 empirical matrices are the open development tier (sealed v1.5.0 evaluation pending; see the Independent Sealed Evaluation section above for v1.4.0 sealed results; the 94 × 270,580 matrix `prot_94` is omitted here).
 
-Fixed-topology ML log-likelihoods use IQ-TREE 3.1.4 `-te` (`GTR+G4` empirical `+F` for DNA, `LG+G4` for protein). On `dna_101`, v1.2.4 ran with explicit `alphabet="dna"` for apples-to-apples comparison, while v1.4.0 auto-detects DNA under default `auto`.
-
-CLADON's `--c20` option uses 20 empirical 3Di-state-conditioned amino-acid profiles (not Quang et al. 2008 C20). Branch supports use a Shimodaira–Hasegawa-style 3-NNI max-minus-min RELL contrast (B = 1,112 resamples; exact Vose-Alias multinomial for `M_eff <= 65,536`, Poisson/normal above; `~4.4 KB/pattern` RAM; `--collapse-polytomies` default 0.95).
+Fixed-topology ML log-likelihoods use IQ-TREE 3.1.4 `-te` (`GTR+G4` empirical `+F` for DNA, `LG+G4` for protein; `+FO` rankings match across all 11 matrices). RAxML-NG ran with matched empirical frequencies (`--model GTR+FC+G4` / `LG+FC+G4`, `--search1`, 8 threads). CLADON's `--c20` uses 20 empirical 3Di-state-conditioned amino-acid profiles (not Quang et al. 2008 C20).
 
 #### Open Development Empirical Phylogenies (11 Matrices, 10 Unique — IQ-TREE 3.1.4 `-te` ML LL / Wall / RAM)
 
-| Matrix | v1.2.4 LL / Wall | v1.4.0 LL / Wall / RAM | IQ-TREE3 fast LL / Wall | FastTree2 LL / Wall | VeryFastTree LL / Wall | CLADON Internal Best LL at IQ / FT Wall | Col / RC RF |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| dna 59 | -53991.57 / 19.80 s | -53902.92 / 8.14 s / 0.21 GB | -53900.94 / 1.89 s | -53959.28 / 10.02 s | -53928.04 / 5.37 s | in setup / -53903.0 done | 0 / 0 |
-| dna 101 | -64782.30 / 30.33 s | -64780.45 / 64.88 s / 0.20 GB | -64914.73 / 1.96 s | -64914.36 / 5.17 s | -64975.62 / 2.71 s | in setup / -64965.2 | 0 / 0 |
-| dna 125 | -825211.24 / 106.21 s | -825204.12 / 79.31 s / 1.66 GB | -825204.13 / 13.27 s | -825660.01 / 91.56 s | -826244.94 / 42.06 s | in setup / -825257.9 done | 0 / 0 |
-| dna 128 | -825216.22 / 159.16 s | -825210.63 / 111.37 s / 1.69 GB | -825210.52 / 25.67 s | -825666.25 / 103.57 s | -826251.32 / 44.69 s | in setup / -825530.8 | 0 / 0 |
-| dna 150 | -39754.30 / 4.04 s | -39625.08 / 18.96 s / 0.19 GB | -39666.92 / 1.71 s | -39758.74 / 4.55 s | -39734.56 / 2.41 s | in setup / -39790.3 | 0 / 0 |
-| dna 218 | -134625.78 / 13.43 s | -134265.68 / 54.30 s / 0.34 GB | -134404.88 / 4.51 s | -134529.22 / 12.31 s | -134673.94 / 5.52 s | in setup / -134778.9 | 0 / 0 |
-| dna 354 | -6867.27 / 5.03 s | -6576.93 / 18.81 s / 0.16 GB | -6583.00 / 1.83 s | -6591.73 / 2.77 s | -6584.33 / 1.39 s | in setup / in setup | 0 / 0 |
-| dna 404 | -161280.09 / 70.39 s | -156226.07 / 221.06 s / 1.94 GB | -156984.99 / 57.71 s | -157313.51 / 168.48 s | -157588.32 / 60.46 s | in setup / -156213.0 | 0 / 0 |
-| dna 500 | -86090.88 / 21.16 s | -85813.83 / 92.28 s / 0.45 GB | -85918.48 / 7.14 s | -85943.42 / 19.14 s | -85945.60 / 8.26 s | in setup / in setup | 0 / 0 |
-| dna 994 | -351538.37 / 76.87 s | -348908.33 / 1314.54 s / 2.28 GB | -349677.74 / 51.62 s | -349402.01 / 119.87 s | -349633.00 / 45.01 s | in setup / -350585.6 | 0 / 0 |
-| prot 140 | -120895.47 / 6.79 s | -120868.37 / 78.58 s / 0.48 GB | -120874.49 / 7.93 s | -120861.94 / 10.70 s | -120890.89 / 3.47 s | in setup / -120767.1 | 0 / N/A |
+| Matrix | CLADON v1.4.0 / wall | CLADON v1.5.0 / wall | Peak RAM | IQ-TREE3 `-fast` (wall) | FastTree 2 | VeryFastTree 8t | RAxML-NG `+FC+G4` (wall) | Col / RC RF |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| dna 59 | -53,902.92 / 8.1 s | -53,901.97 / 1.2 s | 0.19 GB | -53,900.94 / 2.5 s | -53,941.85 | -53,928.04 | -53,901.63 / 3.8 s | 0 / 0 |
+| dna 101 | -64,780.45 / 64.9 s | -64,771.10 / 1.9 s | 0.18 GB | -64,817.40 / 1.6 s | -64,915.53 | -64,975.62 | -64,772.39 / 7.3 s | 0 / 0 |
+| dna 125 | -825,204.12 / 79.3 s | -825,203.98 / 15.9 s | 1.34 GB | -825,204.13 / 18.9 s | -825,588.57 | -826,244.94 | -825,203.98 / 75.7 s | 0 / 0 |
+| dna 128 | -825,210.63 / 111.4 s | -825,210.37 / 14.6 s | 1.36 GB | -825,210.37 / 16.0 s | -825,594.78 | -826,251.32 | -825,210.37 / 73.9 s | 0 / 0 |
+| dna 150 | -39,625.08 / 19.0 s | -39,601.10 / 2.6 s | 0.19 GB | -39,664.66 / 2.2 s | -39,758.74 | -39,734.56 | -39,601.43 / 11.8 s | 0 / 0 |
+| dna 218 | -134,265.68 / 54.3 s | -134,189.56 / 7.0 s | 0.31 GB | -134,441.67 / 4.7 s | -134,467.75 | -134,673.94 | -134,202.84 / 27.1 s | 0 / 0 |
+| dna 354 | -6,576.93 / 18.8 s | -6,561.25 / 5.0 s | 0.18 GB | -6,583.00 / 3.9 s | -6,591.72 | -6,584.32 | -6,562.70 / 11.2 s | 0 / 0 |
+| dna 404 | -156,226.07 / 221.1 s | -156,188.90 / 51.3 s | 1.57 GB | -156,890.58 / 108.5 s | -157,312.67 | -157,588.32 | -156,132.08 / 145.1 s | 0 / 0 |
+| dna 500 | -85,813.83 / 92.3 s | -85,807.69 / 15.0 s | 0.43 GB | -85,943.46 / 9.7 s | -85,941.72 | -85,945.22 | -85,779.85 / 66.6 s | 0 / 0 |
+| dna 994 | -348,908.33 / 1314.5 s | -348,848.02 / 76.9 s | 1.77 GB | -349,450.84 / 32.1 s | -349,397.28 | -349,633.00 | -348,852.16 / 274.8 s | 0 / 0 |
+| prot 140 | -120,868.37 / 78.6 s | -120,855.58 / 19.9 s | 0.50 GB | -120,859.46 / 8.6 s | -120,860.66 | -120,890.89 | -120,850.62 / 55.0 s | 0 / n/a |
 
-Anytime columns report CLADON's monotone best internal `STAGE` LL reached by each incumbent's wall time (`in setup` if still inside starting-tree/model setup; `<LL> done` if already finished). Internal model LL can differ from IQ-TREE `-te` by a constant when BIC picks a non-LG protein matrix (e.g. `prot_140` −120,734 internal vs. −120,868 `-te` `LG+G4`).
+CLADON v1.5.0 beats v1.4.0 on all 11 of 11 open matrices (mean +22.08 LL) at 4.0x–34.9x faster runtime. It beats FastTree 2 and VeryFastTree on 11/11, beats IQ-TREE3 `-fast` on 8/11 and ties 2/11 within 0.2 LL (`dna_125`, `dna_128`; trailing `dna_59` by -1.0 LL at 1.9x faster wall time), and beats RAxML-NG `+FC+G4` on 5/11 and ties 2/11 (`dna_125`, `dna_128`) at 3x–7x faster wall time.
 
-#### Large-Scale Trees, 32-Taxon Regimes, Support Power, and Open MSA Suites (v1.2.4 vs. v1.4.0)
+#### Large-Scale Trees, 32-Taxon Regimes, Support Power, and Open MSA Suites (v1.4.0 vs. v1.5.0)
 
-| Benchmark | v1.2.4 | v1.4.0 | Notes |
+| Benchmark | CLADON v1.4.0 | CLADON v1.5.0 | Notes |
 |---|---:|---:|---|
-| Scale 1000 taxa tree nRF / Wall / RAM | 0.0883 / 26.6 s / 0.48 GB | 0.0812 / 76.0 s / 0.58 GB | Beats FastTree2 0.0843 and VeryFastTree 0.0843 |
-| Scale 10000 taxa tree nRF / Wall / RAM | 0.0902 / 188.0 s / 0.58 GB | 0.0861 / 339.8 s / 0.59 GB | Beats VeryFastTree 0.0899; FastTree2 0.0851 |
-| SILVA 138.2 2500 taxa LL / Wall / RAM | -410638.94 / 38.1 s / 0.69 GB | -409752.45 / 50.0 s / 0.50 GB | DNA `Gamma2 + FP32 + 2-hop SPR`: +886.5 LL & 27% less RAM vs. v1.2.4; trails FastTree2 −1,041.8 LL & VeryFastTree −700.8 LL (31.5 s) |
-| 32t short AA nRF / Wall | 0.0983 / 1.33 s | 0.1000 / 1.37 s | 20 replicates |
-| 32t deep AA nRF / Wall | 0.0621 / 2.59 s | 0.0569 / 2.40 s | 20 replicates |
-| 32t heterotachy AA nRF / Wall | 0.0362 / 2.54 s | 0.0362 / 2.41 s | 20 replicates |
-| 32t gapped AA nRF / Wall | 0.0362 / 2.87 s | 0.0466 / 2.99 s | Gaps as missing by default for column invariance; v1.4.0 `--indel` gives 0.0483 and drops `dna_59` by −1,134 LL (0.0362 was v1.2.4 order-dependent contiguous indels) |
-| 32t DNA GTR nRF / Wall | 0.0603 / 1.04 s | 0.0534 / 0.79 s | 20 replicates |
-| 50-tree sim32 support TPR / FPR at 0.95 | 0.8496 / 0.0230 | 0.6324 / 0.0000 | 1,363 true / 87 false splits; IQ-TREE `-alrt` 0.660 TPR (0.000 FPR); power cost vs. v1.2.4 trades for calibrated star null |
-| Mattbench twilight 34 SP / TC / Wall | 0.4010 / 0.2743 / 3.41 s | 0.4005 / 0.2738 / 2.21 s | H100 GPU PLM |
-| Mattbench superfamily 225 SP / TC / Wall | 0.6962 / 0.4594 / 91.84 s | 0.6966 / 0.4603 / 90.35 s | H100 GPU PLM |
-| Balifam 100 59 SP / TC / ColExp / Wall | 0.8994 / 0.6533 / 2.26× / 618.1 s | 0.8993 / 0.6536 / 2.28× / 601.5 s | H100 GPU PLM |
-| Balifam 1000 56 SP / TC / ColExp | 0.7940 / 0.4836 / 11.21× | 0.7918 / 0.4769 / 11.23× | H100 GPU PLM, all 56 families |
-| BAliBASE-DNA auto 141 SP / TC / ORFs | 0.9014 / 0.7683 / 105 | 0.8956 / 0.7593 / 98 | 6-frame union bound drops 7 short 360–450 nt coding families |
-| Rfam ncRNA 20 SP / TC / ColExp / Wall | 0.8954 / 0.6675 / 1.0489× / 13.82 s | 0.8938 / 0.6721 / 1.0448× / 13.99 s | DNA RC diff 0 of 741588 pairs |
-| Human chimp mitogenome Wall / RAM | 46.52 s / 0.2781 GB | 45.87 s / 0.2828 GB | DNA RC diff 0 chars |
+| SILVA 138.2 16S (N = 2,500, M = 1,200) | -409,177.68 / 38.0 s / 0.50 GB | -406,164.37 / 177.4 s / 1.28 GB | Original v1.4.0 matrix: +3,013.3 LL vs. v1.4.0, +1,898.7 vs. FastTree2 (-408,063.02), +2,142.7 vs. VeryFastTree |
+| SILVA 138.2 16S wide (N = 2,500, M = 1,891) | -688,289.33 / 92.5 s / 0.75 GB | -681,377.62 / 774.6 s / 2.00 GB | Wider 20%-occ slice (774.6 s paired vs. v1.4.0 92.5 s): +6,911.7 LL vs. v1.4.0, +1,886.2 vs. FastTree2 (-683,263.82) |
+| Simulated 1,000 taxa (nRF / wall / RAM) | 0.0812 / 80.2 s / 0.58 GB | 0.0893 / 84.9 s / 1.53 GB | Trails v1.4.0 (0.0812) and FastTree2 (0.0843); higher LG+G4 MLE (-90,766.72 vs. v1.4.0 -90,770.30, true -90,799.86) |
+| Simulated 4,000 taxa DNA (3-seed nRF / wall / RAM) | 0.0690 / 27.1 s / 0.30 GB | 0.0690 / 27.3 s / 0.30 GB | Exact topology parity (RF 566, 550, 538 identical) on N > 2,500 Gamma2 + FP32 path |
+| Simulated 10,000 taxa (nRF / wall / RAM) | 0.0861 / 387.8 s / 0.59 GB | 0.0861 / 429.6 s / 0.59 GB | Identical tree (RF 1,722) on unchanged legacy CAT20 + FP32 path (wall delta is run-to-run noise) |
+| 32t short AA (20 reps nRF / s/tree) | 0.1000 / 1.37 s | 0.0983 / 0.66 s | Improved nRF and 2.1x faster per tree |
+| 32t deep AA (20 reps nRF / s/tree) | 0.0569 / 2.40 s | 0.0638 / 1.38 s | +0.0069 nRF, 1.7x faster per tree |
+| 32t heterotachy AA (20 reps nRF / s/tree) | 0.0362 / 2.41 s | 0.0345 / 1.31 s | Improved nRF and 1.8x faster per tree |
+| 32t gapped AA (20 reps nRF / s/tree) | 0.0466 / 2.99 s | 0.0483 / 1.20 s | Missing-data default; 2.5x faster per tree |
+| 32t DNA GTR (20 reps nRF / s/tree) | 0.0534 / 0.79 s | 0.0552 / 0.12 s | +0.0018 nRF, 6.8x faster per tree |
+| 50-tree sim32 support (TPR / FPR @ 0.95) | 0.6324 / 0.0000 | 0.5885 / 0.0000 | Eliminates N=160/256 DNA and protein star-tree false-split inflation |
+| Balifam 1000 (56 families, SP / TC / exp) | 0.7918 / 0.4769 / 11.23x | 0.8922 / 0.6529 / 2.66x | Plan-7 (N > 256): +10.04 pp SP (40W/5L >2 pp), +17.60 pp TC (34W/4L >5 pp), 4.2x narrower; 362.0 s per-fam (371.9 s 2 shards vs. 2205.9 s v1.4.0, 5.9x faster) |
+| Balifam 100 (59, SP / TC / exp / wall) | 0.8993 / 0.6536 / 2.28x / 601.5 s | 0.8999 / 0.6524 / 2.27x / 684.9 s | N <= 256 progressive consistency preserved (2 gain >2 pp, 0 lose >2 pp) |
+| Mattbench twilight (34, SP / TC / wall) | 0.4005 / 0.2738 / 2.21 s | 0.4005 / 0.2738 / 2.88 s | Exact SP/TC parity |
+| Mattbench superfamily (225, SP / TC / wall) | 0.6966 / 0.4603 / 90.3 s | 0.6966 / 0.4603 / 95.6 s | Exact SP/TC parity |
+| BAliBASE-DNA auto (141, SP / TC / ORFs) | 0.8956 / 0.7593 / 98 | 0.8956 / 0.7593 / 98 | Exact SP/TC/ORF parity |
+| Rfam 20 ncRNA (SP / TC / exp / wall) | 0.8938 / 0.6721 / 1.0448x / 13.99 s | 0.8938 / 0.6721 / 1.0436x / 13.79 s | Exact SP/TC parity, slightly narrower & faster; DNA RC diff: 0 / 741,068 pairs |
+| Human-chimp mitogenome (16.5 kb, wall / RAM) | 45.9 s / 0.283 GB | 48.0 s / 0.327 GB | DNA RC diff: 0 chars |
+| Divergent indel protein (N = 270, 8.9% id, cpp_lite) | 0.0853 (4,025 cols) | 0.2542 (90 cols) | Extreme 8.9%-id indel family (GPU PLM 0.2788); at ~19% id v1.5.0 is 0.112 vs. v1.4.0 0.133 (21x narrower, 7x faster, lower precision), and on 90% fragments 0.860 vs. 0.730 (+13.0 pp) |
 
-#### Null Calibration and Invariance Summary (v1.4.0)
+#### Null Calibration and Invariance Summary (v1.5.0)
 
-| Null / Invariance Check | v1.2.4 | v1.4.0 |
-|---|---:|---:|
-| Star tree 20x32t support >= 0.95 false splits | 217 | 19 |
-| Star tree 20x32t collapse polytomies kept splits | 437 | 19 |
-| Structureless tree N 16 support >= 0.95 false splits | 3 | 0 |
-| Structureless tree N 32 support >= 0.95 false splits | 12 | 0 |
-| Structureless tree N 160 support >= 0.95 false splits | 31 | 7 |
-| Structureless tree N 2048 support >= 0.95 false splits | 302 | 43 |
-| Structureless MSA N 1024 column expansion | 105.00× | 122.46× |
-| Real DNA 59 5-seed flip share / flips / mean SD | 0.0000 / 0 / 0.0000 | 0.0179 / 1 / 0.0040 |
-| Role swap 20 unrelated pairs fwd / rev FP | 0 / 0 | 0 / 0 |
+| Null Class / Check | CLADON v1.4.0 | CLADON v1.5.0 | Details |
+|---|---:|---:|---|
+| Structureless tree (20x32t star, 5 seeds) | 19 / 580 (3.10–3.62%) | 4 / 580 (4–5, 0.69–0.86%) | Exact collapse parity: 4 kept (vs. 19 in v1.4.0) |
+| Paired structureless protein trees (P16 / P32 / P160 / P2048 / P2600) | 0/13, 0/29, 17/157, 44/2,045, 56/2,597 | 0/13, 0/29, 0/157, 29/2,045, 39/2,597 | Identical generators both versions; P2048/P2600 exercise legacy CAT20+FP32 largest path (1.42% / 1.50%); P160 10.5x faster (64.3 vs. 678.2 s) |
+| Paired structureless trees (Prot 256 L=200 & DNA 2,048 L=200) | >300 s timeout / 79 / 2,045 (30.8 s) | 2 / 253 (86.1 s) / 2 / 2,045 (48.2 s) | Identical DNA generator (79 -> 2/2,045 = 0.10%); Prot 256 finishes in 86.1 s (0.79%) |
+| Structureless i.i.d. DNA star (N=160/256, 5 draws each) | 10.19% / 11.86% (L=200) | 0.00% / 0.08% / 0.13% / 0.08% | L=200 & L=1,000 means across 20 draws (max 0.64%) |
+| Finite-branch DNA star (5x32t) & exact hard polytomy (5x4x8t) | n/a | 0 / 145 / 0 / 125 | Exact bipartition truth: 20/20 planted clades kept, 0/125 unplanted (0/5 central 2v2) |
+| Seed stability (real dna_59, 5 seeds) | 1 / 56 / 0.0179 / sd 0.0040 | 2 / 56 / 0.0357 / sd 0.0048 | Within B = 1,112 Monte Carlo SE (0.015) |
+| Shuffle & reverse complement (emp / Rfam20 / mtDNA) | 0 / 0 / 0 | 0 / 0 / 0 | 11/11 empirical colRF=0, 10/10 DNA rcRF=0, 0/741,068 Rfam20 DNA, 0 mtDNA |
+| Role swap (20 unrelated protein pairs, fwd / rev) | 0 / 0 | 0 / 0 | Exact forward/reverse symmetry; unrelated CATH 4/100 (0 NaNs) |
+| Paired structureless MSA (6 prot sizes 16/32/64/256/257/1,024 + DNA 1,024) | 0 FP (N=256 51.45x, N=257 52.56x, P1024 122.46x, D1024 22.26x) | 0 FP / 2.87x / 3.41x / 6.19x / 56.01x / 1.00x / 1.00x / 1.00x | Identical generators both versions; 1.00x at N=1,024 (P & D) and L>=90 random protein, while smaller/shorter draws above N=256 can reach 1.80x–3.28x (e.g. N=257 DNA 1.80x, N=270 L=50 prot 2.24x–3.28x) |
 
 ### Structural protein and coding-DNA MSA (Internal Panel, v1.2.0)
 
@@ -191,7 +192,7 @@ Scores are SP / TC. The two synthetic large-N rows expand the 14-sequence struct
 
 ![CLADON phylogeny and nucleotide/codon benchmarks](figures/fig2_phylo_accuracy_speed.png)
 
-*Figure 2 reflects v1.2.0 benchmarks; see the v1.4.0 table above for current likelihoods and runtimes.*
+*Figure 2 reflects v1.2.0 benchmarks; see the v1.5.0 table above for current likelihoods and runtimes.*
 
 | Regime (32 taxa unless noted) | IQ-TREE 3.1.4 (nRF / s) | FastTree 2.2.0 (nRF / s) | CLADON v1.1.0 (nRF / s) | **CLADON v1.2.0 (nRF / s / model)** |
 |---|---:|---:|---:|---|
@@ -260,12 +261,11 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 | Component | Regime transition | Behavior |
 |---|---|---|
 | Embedding storage | total residues > 500,000 | Stores 480-dim embeddings in an automatically unlinked float16 memory-mapped temp file (`used_fp16_mmap = 1`; `q3` and `qp` stay FP32 in RAM). |
-| Homology spanner | N ≤ 36 / ≤ 1,000 / > 1,000 | `complete` / `sparse_exact` (k-NN ∪ MST ∪ hubs) / `megascale_voronoi` (recursive bounded-bucket Voronoi with cap max(64, ceil(sqrt(N))) and up to 64 top-level consensus hubs). |
+| Large-N MSA architecture | N ≤ 36 / ≤ 256 / > 256 | `complete` / `sparse_exact` progressive consistency / `plan7_medoid_hmm`: canonical full-length farthest-point medoid backbone (`K_core = 64`, core eligibility `len >= 0.65 * median`), Match-state classification (`occ >= 0.50` and `col_gamma >= 0.05`), Plan-7 position-specific Dirichlet transitions (`alpha0 = 1/sqrt(K_core)`), near-node CTMC profiles (`t_near` protein, `0.5 * t_near` DNA; KA beta fitted per family via `solve_ka_beta_from_sample`), and parallel 5-state projection + deterministic insert packing. |
 | Pair-HMM DP | L1·L2 ≤ 2.5M / ≤ 4M / > 4M | Flat 5-state DP / checkpointed O(L·sqrt(L)) full DP / empirical-null spaced-seed anchor-envelope banded checkpointed DP doubling width until `boundary_mass ≤ 1e-3`. |
 | Divergence scoring | L1·L2 ≤ 4M vs > 4M (all N) | Calibrated two-scale `logZ(t)` mixture with cached `(s_emb, s_pssm)` at every N vs single-bin anchor-banded Pair-HMM above 4M cells. |
-| Guide tree and consistency | N ≤ 1,000 vs > 1,000; N ≤ 512 | UPGMA + direct sparse consistency vs iterative medoid bisection + associative 3-hop hub-frame consistency (≤ 64 hubs), with balanced guide-tree weights at all N. Split refinement runs for N ≤ 512 (≤ 160 splits). |
-| Profile-profile MEA | M1·M2 > 4,000,000 | Banded O(M·W) MEA DP doubling width on band touch. Megascale merges band on weighted hub-column indices; otherwise isotonic seriation runs lazily on the first banded merge. |
-| Phylogeny engine | N ≤ 128 / ≤ 1,200 / ≤ 2,000 / > 2,000 | BIONJ + Fitch-MP (N ≥ 16) + Gamma4 + self-stopping NNI + 2-hop SPR + self-widening lazy ML-SPR (≤ 2,000; BME-SPR at 128 < N ≤ 1,200; initial GTR EM at N ≤ 1,200; FP32 CLV guard > 2 GiB). Above N = 2,000 (72× runtime step at 2,000 → 2,001): landmark BIONJ + 2-hop SPR (cap 1,000) + CAT20 (protein non-C20, full-tree refresh round 5) or Gamma2 (DNA / C20) + FP32 CLVs. |
+| Profile-profile MEA (N ≤ 256) | M1·M2 > 4,000,000 | Banded O(M·W) MEA DP doubling width on band touch with lazy isotonic seriation and scale-invariant `cov = total_edge_w / min(sum_wA, sum_wB)` (`cov / (cov + 0.01)`, `need_prof_score = (cov < 0.01)`). |
+| Phylogeny engine | `N <= 2,500`, `pml_mat_bytes <= 48 MiB`, `pml_tree_bytes <= 1,536 MiB` vs larger | `pathml_g4_spr`: Boost-free PathML Gamma4 kernel (`pml_tree_bytes` is a formula proxy; actual peak RSS can reach ~2.7x on very wide matrices, e.g. 3.0 GB vs. 1,109 MiB on 24 x 300k, still below v1.4.0 3.6 GB). Covers DNA up to `N = 2,500` incl. SILVA 2,500 and protein up to `N = 1,966` incl. `sim_1000taxa`; excludes explicit `--c20` and gapped `--indel`. Over-budget or larger matrices route before `eng.R` selection to the lean FP32/CAT20 (protein) or Gamma2 (DNA/`--indel` at N > 2,000) engine, with `tree_scaling_path` and `n_rate_categories` reported directly from C++. |
 
 </details>
 
@@ -273,11 +273,10 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 
 | Module | Constants and ranges | Role |
 |---|---|---|
-| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_emb=2.0`, `w_pssm=1.0`, `rho_3di=1.0`; EBA shift -0.5, variance floor 1e-6; CTMC mutual-information quadrature I(t)/H(pi) in {e^-1, e^-2} across all alphabets; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); edge weight 0.25 + 0.75·mean_max_p; direct 3Di one-hot 0.99; EM channel cache cap 256 MB; long-pair envelope spaced seeds w=8/span=10 DNA / w=4/span=5 AA, HSIZE=65,536, MAX_OCC=8, 32-diagonal bins, min 4 votes, Poisson Bonferroni α=1e-4/n_bins, colinear tile-chaining DP (tile_w=max(256, L1/256), cap 512) | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
-| Bi-affine gap EM | Initial (d1, e1, d2, e2) = (0.030, 0.68, 0.006, 0.94) protein / (0.012, 0.86, 0.002, 0.96) nucleotide; priors `PRIOR_M=50`, `PRIOR_G=10`; bounds d1 in [1e-4, 0.20], e1 in [0.10, 0.94], d2 in [1e-5, 0.08], e2 in [0.70, 0.99] with e2 ≥ e1 + 0.04; stop < 1e-3 (max 3 passes) | Regularized empirical-Bayes gap adaptation |
-| Consistency, hub frame and `--add` | Self-consistency weight 2.0; 2 rounds (1 for N > 512); max 64 hubs (≤ 8 hub columns/profile column, 1e-3·max prune); 0.5/0.5 hub-vs-direct blend; hub-band `sigma_phi=8.0`; Huber 1.345 / Welsch 2.9846 damping 0.7 (lazy); coverage blend `cov / (cov + 0.01)`; MEA gap penalty -1e-4; `--add` penalties (-2.5, -0.35) protein / (-2.0, -0.30) nucleotide at t = 1.0 / 0.5 | Sparse consistency, megascale merges, and incremental alignment |
-| Homology and ORF tests | Nominal α = 0.01; null weights `(1, 1, 0, 1)` protein / `(1, 0, 0, 0)` nucleotide; protein pLM trim `min(10, max(0, (L - 15) / 4))`; 2D non-constant Legendre degree 3; B = 5 forward blocks (119 non-identity permutations, early stop `n_ge ≥ 1` after min_k = 16 full / 4 long for N_unique < 8; up to 32 SHA-256-ordered disjoint pairs vs 4 fixed derangements for N_unique ≥ 8); exact zero-entropy homopolymer check; ORF test L ≥ 60 nt, ≥ 20 codons, ≥ 90% stop-free (0/1,200 false triggers verified in v1.1.0) | Orientation-preserving null calibration and automatic coding detection |
-| Encoder and phylogeny | Window 1,022 aa, stride 768 aa; Gamma α in [0.15, 8.0] (7 initial / 5 post-search steps); CAT20 (20 rates, N > 2,000 protein non-C20, refresh round 5); Gamma2 (N > 2,000 DNA/C20); FP32 CLVs > 2 GiB; 4,096-pattern Fitch-MP cap; 64 canonical anchors; spectral α clamp [0.1, 100]; opt-in `--indel` μ in [0.005, 0.8]; GTR EM 4 initial + 3 post-search passes; BME-SPR 256/128 exact rational Gini columns; SPR screen -8.0, shell gain max(1.0, 2e-5·|LL|), empty-shell budget `rad_evals > 4,000`; RELL support `B = 1,112` (`TARGET_MC_SE = 0.015`, Vose-Alias multinomial for `M_eff <= 65,536`, Poisson/normal above, 6 Newton iters ≤ 2,000 / 2 above, `~4.4 KB/pattern` RAM), `--collapse-polytomies` default 0.95, `c_hac = 1.0` compat field | Windowed encoding, rate heterogeneity, model fitting, and branch support |
+| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_emb=2.0`, `w_pssm=1.0`, `rho_3di=1.0`; EBA shift -0.5, variance floor 1e-6; CTMC mutual-information quadrature I(t)/H(pi) in {e^-1, e^-2}; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); direct 3Di one-hot 0.99; EM channel cache cap 256 MB | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
+| Bi-affine gap EM & Plan-7 HMM | Initial (d1, e1, d2, e2) = (0.030, 0.68, 0.006, 0.94) protein / (0.012, 0.86, 0.002, 0.96) nucleotide; priors `PRIOR_M=50`, `PRIOR_G=10`; Plan-7 activation `N > 256`, `K_core = 64` (14-fam sweep: K=32 0.7848, K=64 0.8398, K=128 0.8371), core eligibility `0.65 * median`, Match thresholds `occ >= 0.50` and `col_gamma >= 0.05` (open cliffs), Dirichlet pseudocount `alpha0 = 1/sqrt(K_core)` (= 0.125), near-node CTMC `t_near` (protein) / `0.5 * t_near` (DNA, open cliff; KA beta fitted via `solve_ka_beta_from_sample` for all alphabets); coverage blend `cov / (cov + 0.01)` with `min(sum_wA, sum_wB)` & `cov < 0.01`; MEA gap penalty -1e-4 | Regularized gap adaptation and large-N Plan-7 Match-state projection |
+| Homology and ORF tests | Nominal α = 0.01; null weights `(1, 1, 0, 1)` protein / `(1, 0, 0, 0)` nucleotide; protein pLM trim `min(10, max(0, (L - 15) / 4))`; 2D Legendre degree 3; B = 5 forward blocks; up to 32 SHA-256-ordered pairs; finite `NaN`/`Inf` guards; ORF test L ≥ 60 nt, ≥ 20 codons, ≥ 90% stop-free across all 6 frames | Orientation-preserving null calibration and automatic coding detection |
+| PathML phylogeny & support | Admission `N <= 2,500`, `pml_mat_bytes <= 48 MiB` (`2*N*4*S*S*8`), `pml_tree_bytes <= 1,536 MiB` (`2*N*4*S*(P+S)*8`); L-BFGS history `m = 16`; Gamma4 Gaussian switch `alpha >= 1e4` (series cap 2,000; < 4e-5 vs. SciPy, measured 3.03e-5 at 10,000 with a 2.9e-5 step in r0, 7.4e-13 below 10,000, 0 order violations); Phase 0 BIC stop `0.5 * log(m)` per move (open cliff); Phase 1 <= 2 exact ML polish passes (`tol = max(1e-3, 1e-7 * abs(LL))`, flat across 1/2/4); 5-branch NNI screen `-2 * log(m)` (`N <= 1,000`); `I4` horizon `2.5 * log2(N)` (flat across 0.5x–2x); 5-branch quartet max-minus-min RELL (`B = 1,112`, Vose-Alias for `M_eff <= 65,536`, Poisson/normal above; polytomy guard `length <= 2e-7` or `delta <= max(1e-4, resolution(LL))`, flat across 0.5x–2x); legacy convergence-stopping support Newton (<= 1e-6, max 16 iters); `--collapse-polytomies` default 0.95 | Path-conditional ML search, model fitting, and calibrated branch support |
 
 </details>
 
@@ -288,7 +287,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
   author  = {Tarashansky, Alexander},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.4.0},
+  version = {1.5.0},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT}
 }

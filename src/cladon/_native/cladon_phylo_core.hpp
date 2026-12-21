@@ -1190,6 +1190,7 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
             for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)u * 3 + k] < 0) { T.adj_node[(size_t)u * 3 + k] = v; T.adj_edge[(size_t)u * 3 + k] = eid; break; }
             for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)v * 3 + k] < 0) { T.adj_node[(size_t)v * 3 + k] = u; T.adj_edge[(size_t)v * 3 + k] = eid; break; }
         };
+        if (N == 3) { link(N, 0, 0.05); link(N, 1, 0.05); link(N, 2, 0.05); return T; }
         int cur = N;
         link(cur, 0, 0.05); link(cur, 1, 0.05);
         for (int t = 2; t <= N - 3; ++t) { int nxt = N + t - 1; link(cur, nxt, 0.05); link(nxt, t, 0.05); cur = nxt; }
@@ -3095,7 +3096,7 @@ struct PhyloMLEngine {
                 if (ivv0) { iv0 = ind_clv[dv]; iscv0 = ind_scale[dv]; }
             }
 
-            int sup_it = (N > 2000) ? 2 : 6;
+            constexpr int sup_it = 16; // Convergence-stopping Newton (stops when |dt| <= 1e-6*max(1,t); zero 6-vs-2 cliff!)
             double ll_star = edge_loglik(T, e, 1e-5, nullptr, nullptr, &pat_ll_star);
             double t_start = std::min(t0, 0.02);
             double t1 = t_start, t2 = t_start;
