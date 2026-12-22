@@ -1244,63 +1244,89 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
     T.adj_node.assign((size_t)V * 3, -1);
     T.adj_edge.assign((size_t)V * 3, -1);
     T.edges.reserve(maxE);
+    // Exact midpoint-cached incremental Fitch stepwise-addition builder (bit-identical to full refresh,
+    // preserving exact edge orientation (nn, v) / (nn, tax) and tie-breaking, stopping dirty propagation
+    // the instant a directed Fitch bitmask stops changing!).
     std::vector<uint32_t> fset((size_t)(2 * maxE) * P, FULL_MASK);
-    std::vector<uint8_t> fval((size_t)(2 * maxE), 0);
+    std::vector<uint32_t> midpoint((size_t)maxE * P, FULL_MASK);
+    std::vector<uint32_t> tmp_buf(P);
 
+    auto fmerge = [&](uint32_t* dst, const uint32_t* a, const uint32_t* b) {
+        for (int p = 0; p < P; ++p) {
+            uint32_t inter = a[p] & b[p];
+            dst[p] = inter ? inter : (a[p] | b[p]);
+        }
+    };
+    auto update_mid = [&](int e) {
+        fmerge(midpoint.data() + (size_t)e * P,
+               fset.data() + (size_t)(2 * e) * P,
+               fset.data() + (size_t)(2 * e + 1) * P);
+    };
     auto add_edge = [&](int u, int v) -> int {
         int eid = (int)T.edges.size();
         T.edges.push_back({u, v, 0.05, 1.0});
         for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)u * 3 + k] < 0) { T.adj_node[(size_t)u * 3 + k] = v; T.adj_edge[(size_t)u * 3 + k] = eid; break; }
         for (int k = 0; k < 3; ++k) if (T.adj_node[(size_t)v * 3 + k] < 0) { T.adj_node[(size_t)v * 3 + k] = u; T.adj_edge[(size_t)v * 3 + k] = eid; break; }
-        fval[2 * eid] = 0; fval[2 * eid + 1] = 0;
         return eid;
     };
+
     int next_int = N, r0 = next_int++;
     add_edge(add_ord[0], r0); add_edge(add_ord[1], r0); add_edge(add_ord[2], r0);
+    for (int k = 0; k < 3; ++k) {
+        std::memcpy(fset.data() + (size_t)(2 * k) * P, leaf_mask.data() + (size_t)add_ord[k] * P, (size_t)P * sizeof(uint32_t));
+    }
+    for (int k = 0; k < 3; ++k) {
+        fmerge(fset.data() + (size_t)(2 * k + 1) * P,
+               fset.data() + (size_t)(2 * ((k + 1) % 3)) * P,
+               fset.data() + (size_t)(2 * ((k + 2) % 3)) * P);
+        update_mid(k);
+    }
 
-    std::function<void(int)> ensure_f = [&](int d) {
-        if (fval[d]) return;
-        int e = d >> 1, side = d & 1;
-        int src = (side == 0) ? T.edges[e].u : T.edges[e].v;
-        int dst = (side == 0) ? T.edges[e].v : T.edges[e].u;
-        uint32_t* out = fset.data() + (size_t)d * P;
-        if (src < N) {
-            std::memcpy(out, leaf_mask.data() + (size_t)src * P, (size_t)P * sizeof(uint32_t));
-            fval[d] = 1;
-            return;
-        }
-        int cd[2] = {-1, -1}, cc = 0;
-        for (int k = 0; k < 3; ++k) {
-            int nb = T.adj_node[(size_t)src * 3 + k], ce = T.adj_edge[(size_t)src * 3 + k];
-            if (nb < 0 || nb == dst) continue;
-            cd[cc++] = 2 * ce + ((T.edges[ce].u == nb) ? 0 : 1);
-        }
-        ensure_f(cd[0]); ensure_f(cd[1]);
-        const uint32_t* a = fset.data() + (size_t)cd[0] * P;
-        const uint32_t* b = fset.data() + (size_t)cd[1] * P;
-        for (int p = 0; p < P; ++p) { uint32_t inter = a[p] & b[p]; out[p] = inter ? inter : (a[p] | b[p]); }
-        fval[d] = 1;
-    };
-
-    auto invalidate_from_f = [&](int start_node, int exclude_edge) {
-        std::vector<std::pair<int, int>> stk;
-        stk.reserve(64); stk.push_back({start_node, exclude_edge});
-        while (!stk.empty()) {
-            auto [u, pe] = stk.back(); stk.pop_back();
-            for (int k = 0; k < 3; ++k) {
-                int ce = T.adj_edge[(size_t)u * 3 + k], nb = T.adj_node[(size_t)u * 3 + k];
-                if (ce < 0 || ce == pe) continue;
-                int d_out = 2 * ce + ((T.edges[ce].u == u) ? 0 : 1);
-                if (fval[d_out]) { fval[d_out] = 0; if (nb >= N) stk.push_back({nb, ce}); }
-            }
-        }
-    };
-
+    std::vector<int> prop_stk;
+    prop_stk.reserve(2 * N);
     for (int step = 3; step < N; ++step) {
         int tax = add_ord[step];
         const uint32_t* tmask = leaf_mask.data() + (size_t)tax * P;
         int curE = (int)T.edges.size();
-        for (int e = 0; e < curE; ++e) { ensure_f(2 * e); ensure_f(2 * e + 1); }
+
+#if defined(CLADON_INSERTION_PROOF)
+        // Compile-time dense twin verification (zero runtime switch in shipped binary!)
+        {
+            std::vector<uint32_t> twin_f((size_t)(2 * curE) * P, FULL_MASK);
+            std::vector<uint8_t> twin_v((size_t)(2 * curE), 0);
+            std::function<void(int)> twin_ens = [&](int d) {
+                if (twin_v[d]) return;
+                int e = d >> 1, side = d & 1;
+                int src = (side == 0) ? T.edges[e].u : T.edges[e].v;
+                int dst = (side == 0) ? T.edges[e].v : T.edges[e].u;
+                uint32_t* out = twin_f.data() + (size_t)d * P;
+                if (src < N) { std::memcpy(out, leaf_mask.data() + (size_t)src * P, (size_t)P * sizeof(uint32_t)); twin_v[d] = 1; return; }
+                int cd[2] = {-1, -1}, cc = 0;
+                for (int k = 0; k < 3; ++k) {
+                    int nb = T.adj_node[(size_t)src * 3 + k], ce = T.adj_edge[(size_t)src * 3 + k];
+                    if (nb < 0 || nb == dst) continue;
+                    cd[cc++] = 2 * ce + ((T.edges[ce].u == nb) ? 0 : 1);
+                }
+                twin_ens(cd[0]); twin_ens(cd[1]);
+                fmerge(out, twin_f.data() + (size_t)cd[0] * P, twin_f.data() + (size_t)cd[1] * P);
+                twin_v[d] = 1;
+            };
+            for (int d = 0; d < 2 * curE; ++d) {
+                twin_ens(d);
+                if (std::memcmp(twin_f.data() + (size_t)d * P, fset.data() + (size_t)d * P, (size_t)P * sizeof(uint32_t)) != 0) {
+                    std::fprintf(stderr, "CLADON_INSERTION_PROOF FAIL: stale fset at step=%d d=%d\n", step, d);
+                    std::abort();
+                }
+            }
+            for (int e = 0; e < curE; ++e) {
+                fmerge(tmp_buf.data(), twin_f.data() + (size_t)(2 * e) * P, twin_f.data() + (size_t)(2 * e + 1) * P);
+                if (std::memcmp(tmp_buf.data(), midpoint.data() + (size_t)e * P, (size_t)P * sizeof(uint32_t)) != 0) {
+                    std::fprintf(stderr, "CLADON_INSERTION_PROOF FAIL: stale midpoint at step=%d e=%d\n", step, e);
+                    std::abort();
+                }
+            }
+        }
+#endif
 
         int best_e = 0; int64_t best_cost = (1LL << 60);
         #pragma omp parallel if ((int64_t)curE * P > 32768)
@@ -1308,13 +1334,10 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
             int loc_e = 0; int64_t loc_cost = (1LL << 60);
             #pragma omp for schedule(static)
             for (int e = 0; e < curE; ++e) {
-                const uint32_t* fu = fset.data() + (size_t)(2 * e) * P;
-                const uint32_t* fv = fset.data() + (size_t)(2 * e + 1) * P;
+                const uint32_t* mid = midpoint.data() + (size_t)e * P;
                 int64_t cost = 0;
                 for (int p = 0; p < P; ++p) {
-                    uint32_t uv_and = fu[p] & fv[p];
-                    uint32_t uv_set = uv_and ? uv_and : (fu[p] | fv[p]);
-                    if ((uv_set & tmask[p]) == 0u) cost += pw[p];
+                    if ((tmask[p] & mid[p]) == 0u) cost += pw[p];
                 }
                 if (cost < loc_cost || (cost == loc_cost && e < loc_e)) { loc_cost = cost; loc_e = e; }
             }
@@ -1323,6 +1346,7 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
                 if (loc_cost < best_cost || (loc_cost == best_cost && loc_e < best_e)) { best_cost = loc_cost; best_e = loc_e; }
             }
         }
+
         int nn = next_int++;
         int u = T.edges[best_e].u, v = T.edges[best_e].v;
         T.edges[best_e].v = nn;
@@ -1331,13 +1355,47 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
         T.adj_node[(size_t)nn * 3 + 0] = u; T.adj_edge[(size_t)nn * 3 + 0] = best_e;
         int e_nv = add_edge(nn, v);
         int e_nt = add_edge(nn, tax);
+
         std::memcpy(fset.data() + (size_t)(2 * e_nv + 1) * P, fset.data() + (size_t)(2 * best_e + 1) * P, (size_t)P * sizeof(uint32_t));
-        fval[2 * best_e + 1] = 0;
-        fval[2 * e_nv + 1] = 1;
-        fval[2 * e_nv] = 0;
-        fval[2 * e_nt] = 0; fval[2 * e_nt + 1] = 0;
-        invalidate_from_f(u, best_e);
-        invalidate_from_f(v, e_nv);
+        std::memcpy(fset.data() + (size_t)(2 * e_nt + 1) * P, tmask, (size_t)P * sizeof(uint32_t));
+
+        int in_d[3]  = {2 * best_e,     2 * e_nv + 1, 2 * e_nt + 1};
+        int out_d[3] = {2 * best_e + 1, 2 * e_nv,     2 * e_nt};
+        int dst_n[3] = {u,              v,            tax};
+        prop_stk.clear();
+        for (int l = 0; l < 3; ++l) {
+            fmerge(fset.data() + (size_t)out_d[l] * P,
+                   fset.data() + (size_t)in_d[(l + 1) % 3] * P,
+                   fset.data() + (size_t)in_d[(l + 2) % 3] * P);
+            update_mid(out_d[l] >> 1);
+            if (dst_n[l] >= N) prop_stk.push_back(out_d[l]);
+        }
+
+        while (!prop_stk.empty()) {
+            int from_d = prop_stk.back(); prop_stk.pop_back();
+            int pe = from_d >> 1;
+            int w_node = ((from_d & 1) == 0) ? T.edges[pe].v : T.edges[pe].u;
+            int sis_in[2] = {-1, -1}, sis_out[2] = {-1, -1}, sis_dst[2] = {-1, -1}, sc = 0;
+            for (int k = 0; k < 3; ++k) {
+                int ce = T.adj_edge[(size_t)w_node * 3 + k];
+                if (ce < 0 || ce == pe) continue;
+                int nb = T.adj_node[(size_t)w_node * 3 + k];
+                bool w_is_u = (T.edges[ce].u == w_node);
+                sis_out[sc] = 2 * ce + (w_is_u ? 0 : 1);
+                sis_in[sc]  = sis_out[sc] ^ 1;
+                sis_dst[sc] = nb;
+                ++sc;
+            }
+            for (int h = 0; h < sc; ++h) {
+                int q = sis_out[h];
+                fmerge(tmp_buf.data(), fset.data() + (size_t)from_d * P, fset.data() + (size_t)sis_in[h ^ 1] * P);
+                uint32_t* qptr = fset.data() + (size_t)q * P;
+                if (std::memcmp(tmp_buf.data(), qptr, (size_t)P * sizeof(uint32_t)) == 0) continue;
+                std::memcpy(qptr, tmp_buf.data(), (size_t)P * sizeof(uint32_t));
+                update_mid(q >> 1);
+                if (sis_dst[h] >= N) prop_stk.push_back(q);
+            }
+        }
     }
     return T;
 }
@@ -1954,8 +2012,14 @@ struct PhyloMLEngine {
         if (per_pat_ll) per_pat_ll->assign(P, 0.0);
         double tot_ll = 0.0, tot_d1 = 0.0, tot_d2 = 0.0;
 
-        #pragma omp parallel for schedule(static) reduction(+:tot_ll,tot_d1,tot_d2) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
-        for (int p = 0; p < P; ++p) {
+        constexpr int BLK_P = 64;
+        const int n_blks = (P + BLK_P - 1) / BLK_P;
+        std::vector<double> blk_ll(n_blks, 0.0), blk_d1(need_deriv ? n_blks : 0, 0.0), blk_d2(need_deriv ? n_blks : 0, 0.0);
+        #pragma omp parallel for schedule(static) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
+        for (int bi = 0; bi < n_blks; ++bi) {
+            double b_ll = 0.0, b_d1 = 0.0, b_d2 = 0.0;
+            int p_end = std::min(P, (bi + 1) * BLK_P);
+            for (int p = bi * BLK_P; p < p_end; ++p) {
             double wp = pat_w[p];
             int cs = (has_c20 && S == 20) ? pat_struct_class[p] : -1;
             const double* pi_p = (cs >= 0) ? c20_models[cs].pi.data() : model.pi.data();
@@ -2023,13 +2087,13 @@ struct PhyloMLEngine {
                 if (need_deriv) { g1_num += er * d1_over_L[r]; g2_num += er * d2_over_L[r]; }
             }
             double ll_p = mx_log + std::log(std::max(wsum, 1e-300));
-            tot_ll += wp * ll_p;
+            b_ll += wp * ll_p;
             if (per_pat_ll) (*per_pat_ll)[p] = ll_p;
             if (need_deriv) {
                 double g1 = g1_num / std::max(wsum, 1e-300);
                 double g2 = g2_num / std::max(wsum, 1e-300) - g1 * g1;
-                tot_d1 += wp * g1;
-                tot_d2 += wp * g2;
+                b_d1 += wp * g1;
+                b_d2 += wp * g2;
             }
         }
 
@@ -2050,17 +2114,22 @@ struct PhyloMLEngine {
                 double v0 = itipv ? (itipv[p] == 1 ? 0.0 : 1.0) : ilv[2*p];
                 double v1 = itipv ? (itipv[p] == 0 ? 0.0 : 1.0) : ilv[2*p+1];
                 double L0 = indel_model.pi[0]*u0*(Pi[0]*v0 + Pi[1]*v1) + indel_model.pi[1]*u1*(Pi[2]*v0 + Pi[3]*v1);
-                tot_ll += wp * (std::log(std::max(L0, 1e-300)) + (iscu ? iscu[p] : 0.0) + (iscv ? iscv[p] : 0.0));
+                b_ll += wp * (std::log(std::max(L0, 1e-300)) + (iscu ? iscu[p] : 0.0) + (iscv ? iscv[p] : 0.0));
                 if (need_deriv) {
                     double L1 = mu_indel * (indel_model.pi[0]*u0*(dPi[0]*v0 + dPi[1]*v1) + indel_model.pi[1]*u1*(dPi[2]*v0 + dPi[3]*v1));
                     double L2 = mu_indel * mu_indel * (indel_model.pi[0]*u0*(d2Pi[0]*v0 + d2Pi[1]*v1) + indel_model.pi[1]*u1*(d2Pi[2]*v0 + d2Pi[3]*v1));
                     double g1 = L1 / std::max(L0, 1e-300);
                     double g2 = L2 / std::max(L0, 1e-300) - g1 * g1;
-                    tot_d1 += wp * g1;
-                    tot_d2 += wp * g2;
+                    b_d1 += wp * g1;
+                    b_d2 += wp * g2;
                 }
             }
+            }
+            blk_ll[bi] = b_ll;
+            if (need_deriv) { blk_d1[bi] = b_d1; blk_d2[bi] = b_d2; }
         }
+        for (int bi = 0; bi < n_blks; ++bi) { tot_ll += blk_ll[bi]; if (need_deriv) { tot_d1 += blk_d1[bi]; tot_d2 += blk_d2[bi]; } }
+
         if (d1_out) *d1_out = tot_d1;
         if (d2_out) *d2_out = tot_d2;
         return tot_ll;
@@ -2472,15 +2541,29 @@ struct PhyloMLEngine {
 
     // One full pass of NNI optimization + local branch polish (canonical deterministic edge order!)
     // Returns number of accepted NNI swaps.
-    int nni_sweep(UnrootedTree& T, double& cur_ll, bool optimize_all_bl = true) {
+    // Local 1-hop dirty-edge mask NNI sweep: skips internal edges whose 4 incident edges did not swap in the prior round.
+    int nni_sweep(UnrootedTree& T, double& cur_ll, bool optimize_all_bl = true, std::vector<uint8_t>* dirty_mask = nullptr) {
         int n_swaps = 0;
         int E = (int)T.edges.size();
+        std::vector<double> su64, sv64, scu0, scv0, iu0, iv0, iscu0, iscv0;
+        std::vector<float> su32, sv32;
+        std::vector<uint8_t> next_dirty;
+        if (dirty_mask) next_dirty.assign((size_t)E, 0);
+        auto mark_nb = [&](int e0, int u0, int v0) {
+            if (!dirty_mask) return;
+            next_dirty[e0] = 1;
+            for (int k = 0; k < 3; ++k) {
+                int eu = T.adj_edge[(size_t)u0 * 3 + k]; if (eu >= 0) next_dirty[eu] = 1;
+                int ev = T.adj_edge[(size_t)v0 * 3 + k]; if (ev >= 0) next_dirty[ev] = 1;
+            }
+        };
         for (int e = 0; e < E; ++e) {
             int u = T.edges[e].u, v = T.edges[e].v;
             if (u < N || v < N) {
                 if (optimize_all_bl) cur_ll = optimize_branch(T, e, 3);
                 continue;
             }
+            if (dirty_mask && !(*dirty_mask)[e]) continue;
             // Internal edge (u, v): optimize current length first
             double ll0 = optimize_branch(T, e, 3);
             cur_ll = ll0;
@@ -2498,8 +2581,7 @@ struct PhyloMLEngine {
             // Save only the 2 directed CLVs of edge e so rejected swaps never invalidate the rest of the tree.
             int du = 2 * e, dv = 2 * e + 1;
             uint8_t vu0 = clv_valid[du], vv0 = clv_valid[dv];
-            std::vector<double> su64, sv64, scu0, scv0, iu0, iv0, iscu0, iscv0;
-            std::vector<float> su32, sv32;
+
             uint8_t ivu0 = 0, ivv0 = 0;
             if (vu0) {
                 if (use_f32_clv) su32 = clv_f32[du]; else su64 = clv[du];
@@ -2534,16 +2616,19 @@ struct PhyloMLEngine {
                 T.edges[e].length = best_t;
                 cur_ll = best_ll;
                 n_swaps++;
+                mark_nb(e, u, v);
                 log_move("nni", cur_ll);
             } else if (best_swap == 2) {
                 apply_nni_swap(T, e, u, v, u_slots[1], v_slots[1]);
                 T.edges[e].length = best_t;
                 cur_ll = best_ll;
                 n_swaps++;
+                mark_nb(e, u, v);
+                log_move("nni", cur_ll);
             } else {
                 // Restore original 2 directed CLVs cleanly
-                if (vu0) { if (use_f32_clv) clv_f32[du] = std::move(su32); else clv[du] = std::move(su64); clv_scale[du] = std::move(scu0); }
-                if (vv0) { if (use_f32_clv) clv_f32[dv] = std::move(sv32); else clv[dv] = std::move(sv64); clv_scale[dv] = std::move(scv0); }
+                if (vu0) { if (use_f32_clv) clv_f32[du].assign(su32.begin(), su32.end()); else clv[du].assign(su64.begin(), su64.end()); clv_scale[du].assign(scu0.begin(), scu0.end()); }
+                if (vv0) { if (use_f32_clv) clv_f32[dv].assign(sv32.begin(), sv32.end()); else clv[dv].assign(sv64.begin(), sv64.end()); clv_scale[dv].assign(scv0.begin(), scv0.end()); }
                 clv_valid[du] = vu0; clv_valid[dv] = vv0;
                 if (has_aux_indel) {
                     if (ivu0) { ind_clv[du] = std::move(iu0); ind_scale[du] = std::move(iscu0); }
@@ -2552,6 +2637,7 @@ struct PhyloMLEngine {
                 }
             }
         }
+        if (dirty_mask) dirty_mask->swap(next_dirty);
         return n_swaps;
     }
 

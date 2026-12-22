@@ -336,26 +336,46 @@ def test_indel_dna_large_n_uses_r2_not_r4():
 
 
 def test_over_budget_dna_uses_legacy_r2_not_g4():
-    """Verify over-budget DNA (pml_tree_bytes > 1,536 MiB) runs legacy Gamma2 (R=2), not legacy Gamma4 or PathML."""
+    """True tiled PathML admission: N = 5,050 DNA (> 5,000 cap) routes to legacy Gamma2 (R = 2),
+    N = 2,050 protein (pml_mat_bytes > 48 MiB) routes to legacy CAT20 (R = 1), and a wide
+    64 x 60,000 wide binary DNA tree (P > 30,000 patterns) fits inside PathML (R = 4) cleanly."""
     cl = cladon.Cladon(device="cpu")
-    rng = np.random.default_rng(15177)
     dna = np.array(list("ACGT"))
-    # 2,050 DNA taxa x 3,150 distinct sites -> pml_tree_bytes = 2*2050*4*4*(3150+4)*8 = 1.54 GiB (1,578 MiB > 1,536 MiB)
-    N, M = 2050, 3150
-    anc = rng.choice(dna, M)
-    recs = []
-    for i in range(N):
-        s = anc.copy()
-        # Mutate ~3% so all 3,150 columns remain distinct patterns while keeping fast tree search
-        m = rng.random(M) < 0.03
-        s[m] = rng.choice(dna, int(m.sum()))
-        recs.append((f"d{i:04d}", "".join(s)))
-    tr = cl.infer_tree(recs, alphabet="dna")
-    assert tr.stats["tree_scaling_path"] == "landmark_bme_g2_f32_nni"
-    assert tr.stats["n_rate_categories"] == 2
+    aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
+
+    # 1. Above N = 5,000 DNA cap -> legacy Gamma2 (R = 2), never legacy Gamma4!
+    rng = np.random.default_rng(15177)
+    anc = rng.choice(dna, 16)
+    recs_d = [(f"d{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(dna, 16), anc))) for i in range(5050)]
+    tr_d = cl.infer_tree(recs_d, alphabet="dna")
+    assert tr_d.stats["tree_scaling_path"] == "landmark_bme_g2_f32_nni"
+    assert tr_d.stats["n_rate_categories"] == 2
+
+    # 2. Above 48 MiB transition-matrix budget (N = 2,050 protein) -> legacy CAT20 (R = 1)!
+    anc_p = rng.choice(aa, 16)
+    recs_p = [(f"p{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(aa, 16), anc_p))) for i in range(2050)]
+    tr_p = cl.infer_tree(recs_p, alphabet="protein")
+    assert tr_p.stats["tree_scaling_path"] == "landmark_bme_cat20_f32_nni"
+    assert tr_p.stats["n_rate_categories"] == 1
+
+    # 3. Wide 64 x 60,000 DNA (P > 30,000 patterns -> > 2.4 GiB under old non-tiled formula, ~280 MiB tiled!)
+    rng_w = np.random.default_rng(15178)
+    L_w = 60000
+    def sim_bin(ids, seq):
+        if len(ids) == 1:
+            return [(f"w{ids[0]:03d}", "".join(seq))]
+        m = len(ids) // 2
+        s1 = seq.copy(); k1 = rng_w.random(L_w) < 0.02; s1[k1] = rng_w.choice(dna, int(k1.sum()))
+        s2 = seq.copy(); k2 = rng_w.random(L_w) < 0.02; s2[k2] = rng_w.choice(dna, int(k2.sum()))
+        return sim_bin(ids[:m], s1) + sim_bin(ids[m:], s2)
+    recs_w = sim_bin(list(range(64)), rng_w.choice(dna, L_w))
+    tr_w = cl.infer_tree(recs_w, alphabet="dna")
+    assert tr_w.stats["tree_scaling_path"] == "pathml_g4_spr"
+    assert tr_w.stats["n_rate_categories"] == 4
+
 
 def test_gap_free_indel_above_2000_equals_default():
-    """On gap-free DNA above N = 2,000, use_indel_model=True must produce an identical tree and path (log-likelihood within FP64 OpenMP reduction rounding)."""
+    """On gap-free DNA above N = 2,000, use_indel_model=True must stay bit-identical to default PathML (0.00e+00 loglik diff)."""
     cl = cladon.Cladon(device="cpu")
     rng = np.random.default_rng(15188)
     dna = np.array(list("ACGT"))
@@ -373,4 +393,4 @@ def test_gap_free_indel_above_2000_equals_default():
     assert tr_ind.stats["n_rate_categories"] == 4
     assert tr_ind.stats["used_indel"] == 0
     assert tr_ind.newick == tr_def.newick
-    assert abs(tr_ind.loglik - tr_def.loglik) <= 1e-12 * max(1.0, abs(tr_def.loglik))
+    assert abs(tr_ind.loglik - tr_def.loglik) == 0.0

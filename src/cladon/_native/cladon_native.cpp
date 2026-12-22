@@ -2436,11 +2436,11 @@ int cladon_infer_tree(
         }
     }
 
-    // Compute site-pattern count P first so full-tree working-set budget (pml_tree_bytes <= 1,536 MiB)
-    // is checked BEFORE setting eng.R = 4 vs Gamma2 (R = 2) or CAT20 (R = 1) on over-budget matrices.
+    // Compute site-pattern count P first so PathML's TRUE tiled resident working-set budget
+    // (pml_work_bytes <= 1,536 MiB; TILE = 16 patterns per thread) is checked BEFORE setting eng.R!
     const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
     const size_t pml_mat_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * (size_t)S_dim * sizeof(double);
-    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 2500 &&
+    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 5000 &&
                              (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (48ULL << 20));
     bool use_cat8 = (!pre_pathml && large_n && !col_rate_cls.empty() && !has_c20_req);
     eng.setup_patterns(
@@ -2449,8 +2449,12 @@ int cladon_infer_tree(
         use_cat8 ? col_rate_cls.data() : nullptr
     );
     if (!use_indel_model) eng.has_aux_indel = false;
-    const size_t pml_tree_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * ((size_t)eng.P + (size_t)S_dim) * sizeof(double);
-    const bool may_pathml = (pre_pathml && !eng.has_aux_indel && pml_tree_bytes <= (1536ULL << 20));
+    const size_t n_thr_est = 8ULL; // fixed 8-thread reference preserves 1t==8t engine-dispatch invariance & non-OMP portability
+    const size_t pat_bytes = (size_t)N * (size_t)eng.P; // Data<S>::obs is uint8_t[N * P]
+    const size_t buf_per_thr = 2ULL * (size_t)(2 * N - 3) * 4ULL * (size_t)S_dim * 16ULL * sizeof(double) + pml_mat_bytes;
+    const size_t rell_bytes = 1112ULL * (size_t)eng.P * sizeof(float);
+    const size_t pml_work_bytes = pat_bytes + pml_mat_bytes + n_thr_est * buf_per_thr + rell_bytes + (48ULL << 20);
+    const bool may_pathml = (pre_pathml && !eng.has_aux_indel && pml_work_bytes <= (1536ULL << 20));
     eng.R = may_pathml ? 4 : (use_cat8 ? 1 : (large_n ? 2 : 4));
     eng.has_cat8 = use_cat8;
     if (use_cat8) eng.cat8_rates = cat8_rates;
@@ -2473,31 +2477,39 @@ int cladon_infer_tree(
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
     }
 
-    // Pure hardware memory guard: if FP64 CLVs would exceed 2 GiB (e.g. 270k-site phylogenomic supermatrices),
-    // store CLVs in FP32 to halve RAM and double cache/DRAM bandwidth (exact same likelihood equation).
-    if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
-        eng.use_f32_clv = true;
-    }
-    eng.alloc_clvs(T);
-
-    // 4. For N <= 1200, run BIC model selection on the start tree, then BME-SPR if N > 128.
-    if (N <= 1200 && n_cand_models > 1 && !eng.has_c20) {
-        double best_bic = 1e300;
-        double logM = std::log((double)std::max(2, M));
-        for (int cid = 0; cid < n_cand_models; ++cid) {
-            load_cand(cid);
-            eng.invalidate_all();
-            double ll_c = eng.edge_loglik(T, 0, T.edges[0].length);
-            int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
-            double bic = -2.0 * ll_c + (double)k_ex * logM;
-            if (bic < best_bic) { best_bic = bic; best_cid = cid; }
-        }
-        load_cand(best_cid);
-        eng.invalidate_all();
-    }
-    // Boost-free PathML Gamma4 search gated by N <= 2,500 and full-tree FP64 working set <= 1,536 MiB
-    // (covers up to N = 2,500 DNA/protein within memory budget; larger matrices use FP32/CAT20 megascale).
+    // Boost-free PathML Gamma4 search gated by N <= 5,000, pml_mat_bytes <= 48 MiB, and true tiled working set <= 1,536 MiB
+    // (admits DNA up to N = 5,000 and protein up to N = 1,966; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
     const bool run_pathml = (may_pathml && !eng.has_c20 && !eng.has_aux_indel && eng.R == 4);
+    if (!run_pathml) {
+        if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
+            eng.use_f32_clv = true;
+        }
+        eng.alloc_clvs(T);
+    }
+
+    // 4. For N <= 1200, run BIC model selection on the start tree (via tiled PathML Pruner when run_pathml is active!).
+    if (N <= 1200 && n_cand_models > 1 && !eng.has_c20) {
+        if (run_pathml) {
+            if (S_dim == 4)
+                best_cid = cladon::pathml::select_bic_model_pathml<4>(T, N, M, aln, n_cand_models, cand_pi, cand_ev, cand_U, cand_Uinv, cand_extra_params, alpha_init);
+            else
+                best_cid = cladon::pathml::select_bic_model_pathml<20>(T, N, M, aln, n_cand_models, cand_pi, cand_ev, cand_U, cand_Uinv, cand_extra_params, alpha_init);
+            load_cand(best_cid);
+        } else {
+            double best_bic = 1e300;
+            double logM = std::log((double)std::max(2, M));
+            for (int cid = 0; cid < n_cand_models; ++cid) {
+                load_cand(cid);
+                eng.invalidate_all();
+                double ll_c = eng.edge_loglik(T, 0, T.edges[0].length);
+                int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
+                double bic = -2.0 * ll_c + (double)k_ex * logM;
+                if (bic < best_bic) { best_bic = bic; best_cid = cid; }
+            }
+            load_cand(best_cid);
+            eng.invalidate_all();
+        }
+    }
     if (run_pathml) {
         if (N > 128 && N <= 1200) {
             bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 8, alpha_init);
@@ -2582,7 +2594,7 @@ int cladon_infer_tree(
     }
 
     // Hobolth-Jensen (2005) exact spectral-integral EM for DNA/RNA GTR exchangeabilities
-    if (S_dim == 4 && !eng.has_c20 && N <= 1200) {
+    if (S_dim == 4 && !eng.has_c20 && !eng.has_cat8) {
         eng.optimize_gtr_em(T, 4);
         cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
     }
@@ -2612,15 +2624,17 @@ int cladon_infer_tree(
     auto ll_tol = [&](double ll) -> double { return std::max(1e-3, 1e-7 * std::fabs(ll)); };
     bool cat_refreshed = false;
     auto run_nni_until_converged = [&](bool polish_first) {
+        std::vector<uint8_t> dirty_e(T.edges.size(), 1);
         for (int r = 0; r < 64; ++r) {
             double prev_ll = cur_ll;
-            int sw = eng.nni_sweep(T, cur_ll, polish_first && (r < 2));
+            int sw = eng.nni_sweep(T, cur_ll, polish_first && (r < 2), &dirty_e);
             tot_nni += sw;
             // On the named megascale CAT20 path (N > 2,000), refresh per-site rate classes on the full tree once NNI settles
             if (large_n && use_cat8 && !cat_refreshed && (r == 5 || sw == 0)) {
                 cat_refreshed = true;
                 std::vector<int> new_cls;
                 eng.refresh_cat_rates_full_tree(T, cat8_rates, new_cls);
+                std::fill(dirty_e.begin(), dirty_e.end(), 1);
                 if ((int)new_cls.size() == M) {
                     eng.setup_patterns(
                         N, M, S_dim, aln, col_gamma,

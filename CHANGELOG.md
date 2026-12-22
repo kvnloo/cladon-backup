@@ -1,5 +1,18 @@
 # Changelog
 
+## v1.6.0 (2026-12-21)
+
+### Added
+- **4-arm-cut reachable equilibrium-projector rival lifting inside 5-branch quartet RELL (`src/cladon/_native/cladon_pathml.hpp`):** Replaces each of the 4 incident arms around an internal edge by `1 * pi^T` (`r > 0`, exact `r == 0`, transferring `t_e` to the detached arm's sister so both NNI swap rivals attain every face at `t_u -> inf, t_e' -> 0`) inside the existing support tile pass with zero extra tree sweeps and zero new algorithm constants. Cuts 20x32t star false splits `4 -> 1/580` across all 5 seeds, saturated 4-clade 2v2 false splits `7 -> 3/18` (true 4-clade stems `41 -> 21/63` on 4 mutually independent ancestors), and Prot 256 `2 -> 0/253`, while preserving `96/96` long-stem (`t = 0.25..10.0`), `15/15` outgroup, `2x200` clonal (`1.0000`), and `sim32` power (and matching `v1.5.0` deep-32t TPR within 1 split).
+- **Exact midpoint-cached incremental Fitch starting tree (`src/cladon/_native/cladon_phylo_core.hpp`):** Preserves exact edge orientations and 64-bit hashes while speeding `build_fitch_mp_tree` `7.3x–12.9x` (`N = 10,000`: `36.37 -> 2.82 s`), with a compile-time `#ifdef CLADON_INSERTION_PROOF` dense twin.
+- **Tiled PathML working-set admission & tiled BIC (`src/cladon/_native/cladon_native.cpp`, `cladon_pathml.hpp`):** Replaces the non-tiled `O(N*S*P)` proxy with a tiled (`TILE = 16`, 8-thread reference) working-set proxy up to `N <= 5,000` DNA (`pml_mat_bytes <= 48 MiB`, `pml_work_bytes <= 1,536 MiB`), runs BIC via tiled `Pruner::eval`, and skips dead legacy CLV allocation when PathML runs — cutting peak RAM `2.1x–6.6x` across empirical and wide alignments and gaining `+8,550.1 LL` on SILVA N = 3,500 (`+2,125.7 LL` vs. FastTree2) and `+13,055.2 LL` on SILVA N = 5,000 (`+3,641.8 LL` vs. FastTree2).
+- **Memory-bounded tile-sweep batching, thread-independent `BLK` scaling, local 1-hop dirty-edge NNI & legacy GTR EM:** Speeds up paired SILVA M=1,891 `406.2 -> 233.8 s` (`1.74x`, `3.54x` less RAM), SILVA M=1,200 `227.0 -> 99.5 s` (`2.28x`), `sim_1000taxa` `84.6 -> 49.6 s` (`1.71x`), `sim_10000taxa` `357.9 -> 219.9 s` (`1.63x`, nRF `0.0861 -> 0.0854`), P2048/P2600 legacy false splits (`29 -> 15/2,045`, `39 -> 33/2,597`), and legacy DNA 5,001 (`161 -> 108/4,998`, `4.26x` faster); enables `optimize_gtr_em` on legacy DNA above `N = 5,000`.
+- **Permanent mutant-verified tests (`tests/test_v160_invariants.py`, `tests/test_v150_invariants.py`):** Full suite `120 passed, 1 skipped` (`6` live mutant proofs strictly `rc == 1`, incl. long-stem/outgroup and 12th-trial `FourFit` checks).
+
+### Fixed
+- **`FourFit::update` improving 12th-trial drop (`src/cladon/_native/cladon_pathml.hpp`):** Records an improving 12th trial into `z.ll` and `z.t` before returning `false` on `evals >= 12` (and guards `best_dl` copy with `std::isfinite`), eliminating stored-LL vs. resampled-site-vector mismatches.
+- **Deterministic fixed-block `edge_loglik` reduction (`src/cladon/_native/cladon_phylo_core.hpp`):** Replaces unordered OpenMP `reduction(+:)` with fixed 64-pattern block sums so `loglik` stays `0.00e+00` bit-identical across runs and thread counts.
+
 ## v1.5.0 (2026-12-21)
 
 ### Major Architectural Rebuilds

@@ -576,7 +576,8 @@ template<int S> struct Pruner {
         int np = (data.p + TILE - 1) / TILE;
         vector<double> L(np, 0.0);
         // Chunked ordered reduction (blocks of 16 tiles) keeps 1-vs-8-thread byte-identity while slashing lock contention!
-        constexpr int BLK = 16;
+        // Thread-count-independent block size preserves exact 1t==8t associativity while keeping cores busy at P=200..3000.
+        const int BLK = (np >= 128) ? 8 : ((np >= 32) ? 4 : 1);
         int nblk = (np + BLK - 1) / BLK;
         #pragma omp parallel
         {
@@ -1032,13 +1033,14 @@ struct FourFit {
         for (int i = 0; i < 4; ++i) u.edges[arm[i] / 2].length = std::max(1e-7, v[i]);
     }
     bool update(Info<5>& v, double tol) {
-        ++evals; if (!std::isfinite(v.ll) || evals >= 12) return false;
+        ++evals; if (!std::isfinite(v.ll)) return false;
         if (v.ll > ll) {
             auto [q, x] = v.advance(next); double diff = v.ll - ll; ll = v.ll; t = next;
-            if (q <= tol || diff <= tol) return false;
+            if (evals >= 12 || q <= tol || diff <= tol) return false;
             for (int i = 0; i < 5; ++i) dir[i] = x[i] - t[i];
             step = 1.0; next = x; guess = q;
         } else {
+            if (evals >= 12) return false;
             step *= 0.5; if (!(step * guess > tol)) return false;
             for (int i = 0; i < 5; ++i) next[i] = std::max(1e-7, t[i] + step * dir[i]);
         }
@@ -1597,8 +1599,10 @@ template<int S> struct JointPlacement {
                 std::max(1e-7, t.edges[k.side[0] / 2].length + t.edges[k.through[0] / 2].length)
             };
         }
-        // Process in chunks of <= 256 candidates to cap Project memory (< 16 MB for proteins!)
-        constexpr int CCHUNK = 256;
+        // Bit-exact memory-bounded hoisted tile sweep: share ONE inward+outward tree pass across large
+        // batches of SPR candidates per Newton iteration (sizing batch to <= 16 MiB Project RAM:
+        // 8,192 for DNA S=4, 320 for protein S=20 -> 20-32x fewer full-tree passes at zero extra RAM!).
+        constexpr int CCHUNK = (int)((16ULL << 20) / sizeof(Project));
         for (int c0 = 0; c0 < count; c0 += CCHUNK) {
             int cc = std::min(CCHUNK, count - c0);
             vector<int> todo(cc); std::iota(todo.begin(), todo.end(), c0);
@@ -1641,7 +1645,6 @@ template<int S> struct JointPlacement {
                     if (!fit_merged) step[3] = x.t[3];
                     x.forecast = v.ll + guess; ++x.n;
                     if (x.best_ll > tol) {
-                        // Accept positive move cleanly (polish 1 more step if guess > 0.5 and n < 3)
                         if (x.n < 3 && guess > 0.5 && imp > tol) { x.t = step; next.push_back(k); }
                         else ready.push_back({rt.d, rt.z, x.best_t, x.best_ll});
                         continue;
@@ -1683,6 +1686,35 @@ template<int S> struct JointPlacement {
 };
 
 
+
+template<int S>
+int select_bic_model_pathml(
+    const UnrootedTree& T,
+    int N, int M, const uint8_t* aln,
+    int n_cand, const double* cand_pi, const double* cand_ev, const double* cand_U, const double* cand_Uinv,
+    const int* cand_extra_params, double alpha_init
+) {
+    Data<S> data(N, M, aln);
+    Pruner<S> pruner(data);
+    double best_bic = 1e300;
+    int best_cid = 0;
+    const double logM = std::log((double)std::max(2, M));
+    for (int cid = 0; cid < n_cand; ++cid) {
+        CTMCEigen ce;
+        ce.S = S;
+        ce.pi.assign(cand_pi + (size_t)cid * S, cand_pi + (size_t)(cid + 1) * S);
+        ce.evals.assign(cand_ev + (size_t)cid * S, cand_ev + (size_t)(cid + 1) * S);
+        ce.U.assign(cand_U + (size_t)cid * S * S, cand_U + (size_t)(cid + 1) * S * S);
+        ce.Uinv.assign(cand_Uinv + (size_t)cid * S * S, cand_Uinv + (size_t)(cid + 1) * S * S);
+        Model<S> mod;
+        mod.init_from_cladon_eigen(ce, std::clamp(alpha_init, 0.05, 50.0));
+        double ll_c = pruner.eval(T, mod);
+        int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
+        double bic = -2.0 * ll_c + (double)k_ex * logM;
+        if (bic < best_bic) { best_bic = bic; best_cid = cid; }
+    }
+    return best_cid;
+}
 
 template<int S>
 void run_pathml_tree(
@@ -1945,13 +1977,41 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
             for (int s = 0; s < S; ++s) raw.f[s][k] *= r;
         }
     };
-    auto eval_tile = [&](Buffer& b, const FourFit& z, const P5& X, int start, double* out_pat) -> Info<5> {
-        array<Values, 5> grad{}; Values total{};
+    auto eval_tile = [&](Buffer& b, const FourFit& z, const P5& X, int start, double* out_pat, double* out_eq4_pat, double* out_eq4_ll) -> Info<5> {
+        array<Values, 5> grad{}; Values total{}; array<Values, 4> eq_total{};
         for (int r = 0; r < RATES; ++r) {
             State* a = &b.a[(size_t)2 * g.E * r]; State arm[4], A, B, L, R, tmp, parm;
             auto [i, j] = g.child[2 * z.e]; auto [h, k] = g.child[2 * z.e + 1];
-            A.prod(a[i], a[j]); B.prod(a[h], a[k]); R.project(p.P[(size_t)z.e * RATES + r], B);
+            A.prod(a[i], a[j]); B.prod(a[h], a[k]);
+            R.project(p.P[(size_t)z.e * RATES + r], B);
             Values weight = A.dot(R, m.pi);
+            if (out_eq4_pat) {
+                // Exact 4-arm-cut reachable equilibrium-projector faces: replace each incident arm u in {i,j,h,k} by 1*pi^T
+                // (keeping r == 0 exact). Cutting an incident arm reduces the remaining 3 subtrees to a 3-star with t_e
+                // transferred to u's sister, so BOTH NNI swap rivals strictly attain every face at t_u -> inf, t_e' -> 0.
+                if (m.rate[r] > 0.0) {
+                    L.project(p.P[(size_t)z.e * RATES + r], A);
+                    int aid[4] = {i, j, h, k};
+                    Values rest[4] = {a[j].dot(R, m.pi), a[i].dot(R, m.pi), a[k].dot(L, m.pi), a[h].dot(L, m.pi)};
+                    for (int u = 0; u < 4; ++u) {
+                        const State& au = a[aid[u]];
+                        for (int j0 = 0; j0 < K; ++j0) {
+                            V su{};
+                            for (int st = 0; st < S; ++st) su += m.pi[st] * au.f[st][j0];
+                            for (int l = 0; l < LANES; ++l) {
+                                double wl = weight[j0][l], pr = b.post[r][j0][l], rv = rest[u][j0][l];
+                                if (wl > 0.0 && pr > 0.0 && su[l] > 0.0 && rv > 0.0)
+                                    eq_total[u][j0][l] += pr * ((su[l] / wl) * rv);
+                            }
+                        }
+                    }
+                } else {
+                    for (int u = 0; u < 4; ++u)
+                        for (int j0 = 0; j0 < K; ++j0)
+                            for (int l = 0; l < LANES; ++l)
+                                if (b.post[r][j0][l] > 0.0) eq_total[u][j0][l] += b.post[r][j0][l];
+                }
+            }
             for (int u = 0; u < 4; ++u) {
                 int d = z.arm[u]; State raw = p.message(b, g, a, d, tmp); rescale(raw, a[d]);
                 arm[u].project(X[r][u], raw);
@@ -1987,6 +2047,14 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
                 double dl = std::log(tv / w);
                 if (out_pat) out_pat[j] = dl;
                 res.ll += w * dl;
+                if (out_eq4_pat) {
+                    for (int u = 0; u < 4; ++u) {
+                        double ev = eq_total[u][k][l];
+                        double deq = (ev > 0.0) ? std::log(ev / w) : -1e6;
+                        out_eq4_pat[(size_t)u * width + j] = deq;
+                        if (out_eq4_ll) out_eq4_ll[u] += w * deq;
+                    }
+                }
             }
             V y[5];
             for (int u = 0; u < 5; ++u) {
@@ -1998,12 +2066,16 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
         return res;
     };
 
-    constexpr int ECHUNK = 64;
+    const size_t bytes_per_edge = (size_t)8 * (size_t)width * sizeof(double) + (size_t)2 * sizeof(P5);
+    const int ECHUNK = std::clamp((int)((32ULL << 20) / std::max((size_t)1, bytes_per_edge)), 64, 1024);
     for (int e0 = 0; e0 < (int)internal.size(); e0 += ECHUNK) {
         int ec = std::min(ECHUNK, (int)internal.size() - e0);
         int jc = 2 * ec;
         vector<double> best_dl((size_t)jc * width, 0.0);
         vector<double> tmp_dl((size_t)jc * width, 0.0);
+        vector<double> eq_dl((size_t)4 * ec * width, 0.0);
+        vector<double> eq_ll((size_t)4 * ec, 0.0);
+        bool first_iter = true;
         vector<int> todo(jc); std::iota(todo.begin(), todo.end(), 0);
         while (!todo.empty()) {
             int M_j = (int)todo.size();
@@ -2027,17 +2099,29 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
                             a[d].project(p.P[(size_t)(d / 2) * RATES + r], x); a[d].scale(nullptr);
                         }
                     }
-                    for (int i = 0; i < M_j; ++i) acc[i] = eval_tile(b, jobs[2 * e0 + todo[i]], X[i], start, tmp_dl.data() + (size_t)todo[i] * width);
+                    vector<double> eq_acc(first_iter ? (size_t)4 * ec : 0, 0.0);
+                    for (int i = 0; i < M_j; ++i) {
+                        int lid = todo[i];
+                        bool do_eq = (first_iter && (lid % 2 == 0));
+                        acc[i] = eval_tile(b, jobs[2 * e0 + lid], X[i], start,
+                                           tmp_dl.data() + (size_t)lid * width,
+                                           do_eq ? (eq_dl.data() + (size_t)4 * (lid / 2) * width) : nullptr,
+                                           do_eq ? (&eq_acc[(size_t)4 * (lid / 2)]) : nullptr);
+                    }
                     #pragma omp ordered
-                    { for (int i = 0; i < M_j; ++i) sum[i].add(acc[i]); }
+                    {
+                        for (int i = 0; i < M_j; ++i) sum[i].add(acc[i]);
+                        if (first_iter) for (size_t lx = 0; lx < (size_t)4 * ec; ++lx) eq_ll[lx] += eq_acc[lx];
+                    }
                 }
             }
             vector<int> pending;
             for (int i = 0; i < M_j; ++i) {
                 int lid = todo[i]; auto& z = jobs[2 * e0 + lid];
-                if (sum[i].ll > z.ll) std::copy_n(tmp_dl.data() + (size_t)lid * width, P, best_dl.data() + (size_t)lid * width);
+                if (std::isfinite(sum[i].ll) && sum[i].ll > z.ll) std::copy_n(tmp_dl.data() + (size_t)lid * width, P, best_dl.data() + (size_t)lid * width);
                 if (z.update(sum[i], tol)) pending.push_back(lid);
             }
+            first_iter = false;
             pending.swap(todo);
         }
 
@@ -2046,11 +2130,20 @@ double compute_5branch_rell_supports(Pruner<S>& p, Tree& t, const Model<S>& m) {
             int e = internal[e0 + lx];
             const auto& j1 = jobs[2 * (e0 + lx)];
             const auto& j2 = jobs[2 * (e0 + lx) + 1];
-            double delta_obs = -2.0 * std::max(j1.ll, j2.ll);
-            if (t.edges[e].length <= 2e-7 || delta_obs <= std::max(1e-4, resolution(ll0))) { t.edges[e].support = 0.0; continue; }
+            // Lift either 5-branch rival to the best of the 4 reachable incident-arm equilibrium faces whenever eq_l > rival.ll.
+            // Cutting an incident arm is strictly attainable by both NNI rivals (at t_u -> inf, t_e' -> 0).
+            int best_u = 0;
+            for (int u = 1; u < 4; ++u) if (eq_ll[(size_t)4 * lx + u] > eq_ll[(size_t)4 * lx + best_u]) best_u = u;
+            double eq_l = eq_ll[(size_t)4 * lx + best_u];
+            double r1_ll = j1.ll, r2_ll = j2.ll;
             const double* d1 = best_dl.data() + (size_t)(2 * lx) * width;
             const double* d2 = best_dl.data() + (size_t)(2 * lx + 1) * width;
-            double m1 = j1.ll / M_eff_d, m2 = j2.ll / M_eff_d;
+            const double* de = eq_dl.data() + (size_t)(4 * lx + best_u) * width;
+            if (eq_l > r1_ll) { r1_ll = eq_l; d1 = de; }
+            if (eq_l > r2_ll) { r2_ll = eq_l; d2 = de; }
+            double delta_obs = -2.0 * std::max(r1_ll, r2_ll);
+            if (t.edges[e].length <= 2e-7 || delta_obs <= std::max(1e-4, resolution(ll0))) { t.edges[e].support = 0.0; continue; }
+            double m1 = r1_ll / M_eff_d, m2 = r2_ll / M_eff_d;
             int n_pass = 0;
             for (int b = 0; b < B_RELL; ++b) {
                 const float* bw = boot_w.data() + (size_t)b * P;
