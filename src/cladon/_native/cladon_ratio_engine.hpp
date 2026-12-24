@@ -136,6 +136,7 @@ template<int S> struct RatioEngine {
         vector<Info<1>> g;
     };
     template<int D> struct Sites { F v[D + 1][H]; };  // likelihood ratio of every site and its derivatives
+    struct PatchAcc { F v[RATES][H]; I e[RATES][H]; }; // per-rate mantissa and exact base-2 exponent for patch gains
     struct Slope {                                    // d log L / dT and mean exit rate of one edge and rate, summed over sites
         double d = 0.0, h = 0.0;
         void add(const Slope& o) { d += o.d; h += o.h; }
@@ -155,7 +156,7 @@ template<int S> struct RatioEngine {
         AlignedArray<Sites<3>> moves;
         AlignedArray<Sites<5>> swaps;
         AlignedArray<Sites<1>> gaps;
-        AlignedArray<Sites<0>> ratios;
+        AlignedArray<PatchAcc> ratios;
         AlignedArray<Info<3>> m;
         AlignedArray<Info<5>> s;
         AlignedArray<Info<1>> g;
@@ -754,8 +755,7 @@ template<int S> struct RatioEngine {
 
     CLADON_INLINE void patch_kernel(const RatioEngine& q, const vector<Patch>& patch, int start, const F* post, Arena& w, double* gain) {
         Message *a = w.msg.get(), *part = w.ref.get();
-        Sites<0>* ratio = w.ratios.get();
-        std::fill_n(ratio, patch.size(), Sites<0>{});
+        PatchAcc* ratio = w.ratios.get();
         F tmp[S * H], hat[S * H], side[2][S * H]{}, whole[H]{}, other[H]{};
         for (int r = 0; r < RATES; ++r) {
             sweep(q, a, r, start);
@@ -777,20 +777,47 @@ template<int S> struct RatioEngine {
                     for (int h = 0; h < H; ++h) power[h] -= ((I)part[j].mul[h] >> 23) - 127;
                 }
                 for (int h = 0; h < H; ++h) {
-                    const I alive = (whole[h] > F{}) & (post[r * H + h] > F{});
-                    const I low = I{} - 126, high = I{} + 120;
-                    const I e = power[h] > low ? (power[h] < high ? power[h] : high) : low;
-                    ratio[k].v[0][h] += alive ? post[r * H + h] * other[h] / whole[h] * (F)((e + 127) << 23) : F{};
+                    const I nan_lane = (other[h] != other[h]) | (whole[h] != whole[h]) | (post[r * H + h] != post[r * H + h]);
+                    const I alive = (whole[h] > F{}) & (post[r * H + h] > F{}) & (other[h] > F{}) & ~nan_lane;
+                    F p_r = alive ? post[r * H + h] : F{};
+                    F o_r = alive ? other[h] : F{};
+                    F w_r = alive ? whole[h] : (F{} + 1.0f);
+                    I e = power[h] & alive, ew{};
+                    split(p_r, e);
+                    split(o_r, e);
+                    split(w_r, ew);
+                    e -= ew;
+                    ratio[k].v[r][h] = nan_lane ? (F{} + std::numeric_limits<float>::quiet_NaN()) : (alive ? (p_r * o_r) / w_r : F{});
+                    ratio[k].e[r][h] = e;
                 }
             }
         }
         for (size_t k = 0; k < patch.size(); ++k) {
             gain[k] = 0.0;
             for (int j = 0; j < W && start + j < q.data.p; ++j) {
-                const float val = ratio[k].v[0][j / 8][j % 8];
-                if (std::isnan(val)) gain[k] = std::numeric_limits<double>::quiet_NaN();
-                else if (std::isinf(val) && val > 0.0f) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::max());
-                else gain[k] += q.data.weight[start + j] * std::log((double)(val > std::numeric_limits<float>::min() ? val : std::numeric_limits<float>::min()));
+                const int h = j / 8, l = j % 8;
+                bool any_nan = false, any_inf = false, any_pos = false;
+                int top = std::numeric_limits<int>::min();
+                for (int r = 0; r < RATES; ++r) {
+                    const float vr = ratio[k].v[r][h][l];
+                    if (std::isnan(vr)) { any_nan = true; break; }
+                    if (std::isinf(vr) && vr > 0.0f) { any_inf = true; continue; }
+                    if (vr > 0.0f) {
+                        const int er = (int)ratio[k].e[r][h][l];
+                        if (!any_pos || er > top) { top = er; any_pos = true; }
+                    }
+                }
+                if (any_nan) gain[k] = std::numeric_limits<double>::quiet_NaN();
+                else if (any_inf) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::max());
+                else if (!any_pos) gain[k] += q.data.weight[start + j] * std::log((double)std::numeric_limits<float>::min());
+                else {
+                    double sum = 0.0;
+                    for (int r = 0; r < RATES; ++r) {
+                        const double x = ratio[k].v[r][h][l];
+                        if (x > 0.0) sum += std::ldexp(x, (int)ratio[k].e[r][h][l] - top);
+                    }
+                    gain[k] += q.data.weight[start + j] * (std::log(sum) + top * 0.693147180559945309417);
+                }
             }
         }
     }
