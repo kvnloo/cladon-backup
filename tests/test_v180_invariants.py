@@ -157,73 +157,74 @@ def test_plan7_dna_insert_bucket_revcomp_invariant():
             assert da[k] == db[k] or da[k] == db[k].translate(rc_tr)[::-1], f"Plan-7 DNA RC mismatch on {k}"
 
 
-def test_ordered_gradient_sweep_1t_4t_and_images_messages_bit_exact():
-    """Pruner::Sweep gradient tensor and branch stats are bit-exact across 1t vs 4t and images vs messages layouts."""
+def test_likelihood_gradients_match_finite_differences_and_do_not_depend_on_threads():
+    """The single-precision statistics behind the fit of branch lengths, rate shape and nucleotide exchangeabilities give the slopes of the
+    double-precision log likelihood, on trees with gaps, and the same bits on one thread and on four."""
     import cladon as _cl
 
     native_dir = os.path.join(os.path.dirname(_cl.__file__), "_native")
     cpp = r"""
 #include <cstdio>
-#include <cstdint>
-#include <vector>
 #include <random>
-#include "cladon_pathml.hpp"
-using namespace cladon;
+#include <vector>
+#include "cladon_ratio_engine.hpp"
 using namespace cladon::pathml;
-static uint64_t h64(const void* p, size_t n) {
-    const uint8_t* b = (const uint8_t*)p;
-    uint64_t h = 14695981039346656037ULL;
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ULL; }
-    return h;
-}
-int main() {
-    const int N = 40, M = 1100;
-    std::mt19937_64 rng(18300);
-    std::vector<uint8_t> aln((size_t)N * M);
-    for (int c = 0; c < M; ++c)
-        for (int i = 0; i < N; ++i)
-            aln[(size_t)i * M + c] = (c == 0 || (rng() % 5 == 0)) ? 20 : (uint8_t)(rng() % 20);
-    UnrootedTree T; T.N = N;
-    T.edges.push_back({0, N, 0.1, 0.0}); T.edges.push_back({1, N, 0.1, 0.0}); T.edges.push_back({2, N, 0.1, 0.0});
+template<int S> void check(int N, int M) {
+    std::mt19937_64 rng(18300 + S);
+    Tree t; t.N = N;
+    for (int k = 0; k < 3; ++k) t.edges.push_back({k, N, 0.1, 0.0});
     for (int i = 3; i < N; ++i) {
-        int ei = (int)(rng() % T.edges.size());
-        int u = T.edges[ei].u, v = T.edges[ei].v;
-        T.edges[ei] = {u, N + i - 2, 0.06, 0.0};
-        T.edges.push_back({v, N + i - 2, 0.06, 0.0});
-        T.edges.push_back({i, N + i - 2, 0.09, 0.0});
+        const int e = (int)(rng() % t.edges.size()), v = t.edges[e].v;
+        t.edges[e] = {t.edges[e].u, N + i - 2, 0.06, 0.0};
+        t.edges.push_back({v, N + i - 2, 0.02 + 0.01 * (rng() % 9), 0.0});
+        t.edges.push_back({i, N + i - 2, 0.03 + 0.01 * (rng() % 30), 0.0});
     }
-    T.rebuild_adj();
-    Model<20> mod;
-    for (int i = 0; i < 20; ++i) mod.pi[i] = 0.05;
-    for (int i = 0; i < 20; ++i) for (int j = 0; j < 20; ++j) mod.R[i * 20 + j] = (i == j) ? 0.0 : (1.0 + 0.05 * ((i + j) % 7));
-    mod.alpha = 0.7; mod.rebuild();
-    Data<20> data(N, M, aln.data());
-    Pruner<20> p(data);
-    p.matrices(T, mod);
-    int np = (data.p + TILE - 1) / TILE;
-    const int BLK = (np >= 128) ? 8 : ((np >= 32) ? 4 : 1);
-    p.total.assign((size_t)p.g.E * RATES * 400, 0.0);
-    std::vector<double> L1(np, 0.0), L2(np, 0.0);
-    Pruner<20>::Sweep<false>(p).images(L1, mod, BLK);
-    uint64_t hi = h64(p.total.data(), p.total.size() * sizeof(double));
-    double lli = std::accumulate(L1.begin(), L1.end(), 0.0);
-    p.total.assign((size_t)p.g.E * RATES * 400, 0.0);
-    Pruner<20>::Sweep<true>(p).messages(L2, mod, BLK);
-    uint64_t hm = h64(p.total.data(), p.total.size() * sizeof(double));
-    double llm = std::accumulate(L2.begin(), L2.end(), 0.0);
-    if (hi != hm || lli != llm) { std::fprintf(stderr, "MISMATCH img=%016llx msg=%016llx\n", (unsigned long long)hi, (unsigned long long)hm); return 2; }
-    std::printf("%016llx %.15f\n", (unsigned long long)hi, lli);
-    return 0;
+    t.adj_node.assign((2 * N - 2) * 3, -1); t.adj_edge.assign((2 * N - 2) * 3, -1); t.rebuild_adj();
+    std::vector<uint8_t> aln((size_t)N * M);
+    for (int c = 0; c < M; ++c) {
+        const uint8_t common = rng() % S;
+        for (int i = 0; i < N; ++i) aln[(size_t)i * M + c] = rng() % 8 == 0 ? S : (rng() % 3 ? common : (uint8_t)(rng() % S));
+    }
+    Model<S> m;
+    double sum = 0.0;
+    for (int i = 0; i < S; ++i) sum += m.pi[i] = 1.0 + 0.2 * (i % 4);
+    for (double& x : m.pi) x /= sum;
+    for (int i = 0; i < S; ++i) for (int j = 0; j < S; ++j) m.R[i * S + j] = i == j ? 0.0 : 1.0 + 0.3 * ((i + j) % 5);
+    m.alpha = 0.7; m.rebuild();
+    const Data<S> data(N, M, aln.data());
+    RatioEngine<S> engine(data);
+    Stats<S> z;
+    const double ll = engine.eval(t, m, z, S == 4), exact = log_likelihood(data, t, m);
+    const Coordinates<S> c(z, t, m, S == 4, 1e-7);
+    const auto x = c.encode(t, m), g = c.gradient(z, t, m);
+    double worst = 0.0, size = 0.0;
+    for (size_t k = 0; k < x.size(); ++k) {
+        double side[2];
+        for (int s = 0; s < 2; ++s) {
+            auto y = x; y[k] += s ? 1e-4 : -1e-4;
+            Tree u = t; Model<S> w = m;
+            if (!c.decode(y, u, w)) return;
+            side[s] = log_likelihood(data, u, w);
+        }
+        const double slope = (side[1] - side[0]) / 2e-4;
+        worst = std::max(worst, std::abs(slope - g[k]));
+        size = std::max(size, std::abs(slope));
+    }
+    std::printf("%d %zu %.3e %.3e %.3e | %.17g", S, x.size(), std::abs(ll - exact), worst, size, ll);
+    for (double v : g) std::printf(" %.17g", v);
+    std::printf("\n");
 }
+int main() { check<4>(30, 900); check<20>(24, 300); }
 """
     with tempfile.TemporaryDirectory() as td:
-        src_p = os.path.join(td, "t_kh.cpp")
-        bin_p = os.path.join(td, "t_kh")
+        src_p, bin_p = os.path.join(td, "t.cpp"), os.path.join(td, "t")
         open(src_p, "w").write(cpp)
-        subprocess.run(
-            ["g++", "-O2", "-std=c++20", "-fopenmp", "-D_GLIBCXX_ASSERTIONS", f"-I{native_dir}", src_p, "-o", bin_p],
-            check=True,
-        )
-        o1 = subprocess.run([bin_p], env={**os.environ, "OMP_NUM_THREADS": "1"}, capture_output=True, text=True, check=True).stdout.strip()
-        o4 = subprocess.run([bin_p], env={**os.environ, "OMP_NUM_THREADS": "4"}, capture_output=True, text=True, check=True).stdout.strip()
-        assert o1 == o4, f"1t vs 4t gradient mismatch: {o1} != {o4}"
+        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", "-D_GLIBCXX_ASSERTIONS", f"-I{native_dir}", src_p, "-o", bin_p], check=True)
+        one, four = (subprocess.run([bin_p], env={**os.environ, "OMP_NUM_THREADS": k}, capture_output=True, text=True, check=True).stdout for k in ("1", "4"))
+    assert one == four
+    lines = one.strip().splitlines()
+    assert len(lines) == 2
+    for line in lines:
+        states, parameters, off, worst, size = line.split(" | ")[0].split()
+        assert int(parameters) == (2 * 30 - 3 + 7 if states == "4" else 2 * 24 - 3 + 1)
+        assert float(off) < 0.01 and float(worst) < 1e-3 * float(size) + 1e-2, line[:80]

@@ -115,19 +115,19 @@ def test_s1_exact_integer_half_occupancy_no_rounding_drop():
     assert n_dom_cols >= 20, f"Exact-half insert domain lost to rounding! n_dom_cols={n_dom_cols}"
 
 
-def test_unified_4arm_rell_support_above_pathml_cap():
-    """Trees above PathML's working-set cap must use unified 4-arm-cut 5-branch quartet RELL support (low star FP!)."""
-    # N = 2,900, L = 40 protein crosses pml_work_bytes > 1,536 MiB -> legacy PhyloMLEngine search + unified 4-arm support!
+def test_random_proteins_of_any_number_support_almost_no_split():
+    """Random proteins of 40 residues take the unified pathml_g4_spr search and support almost no split at 0.95 (N=2900 under CLADON_RUN_SLOW_TESTS=1, N=400 in default CI)."""
+    N = 2900 if os.environ.get("CLADON_RUN_SLOW_TESTS") == "1" else 400
     rg = np.random.default_rng(1903)
     aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
-    recs = [(f"p{i:04d}", "".join(rg.choice(aa, 40))) for i in range(2900)]
+    recs = [(f"p{i:04d}", "".join(rg.choice(aa, 40))) for i in range(N)]
     tr = cladon.Cladon(device="cpu").infer_tree(recs, alphabet="protein")
-    assert tr.stats.get("tree_scaling_path") != "pathml_g4_spr"
+    assert tr.stats.get("tree_scaling_path") == "pathml_g4_spr"
     sups = [float(x) for x in re.findall(r"\)([0-9]+(?:\.[0-9]+)?):", tr.newick)]
-    assert len(sups) == 2897
+    assert len(sups) == N - 3
     fp95 = sum(x >= 0.95 for x in sups)
-    # Legacy unlifted support produces ~35-50 false splits here; unified 4-arm-cut RELL produces <= 6 (< 0.21%)!
-    assert fp95 <= 10, f"Unified 4-arm support failed above PathML cap! fp95={fp95}/2897"
+    max_fp = 10 if N == 2900 else 0
+    assert fp95 <= max_fp, f"fp95={fp95}/{N - 3}"
 
 
 def test_s3_cross_cpu_haswell_skylakex_protein_bit_exact():
@@ -188,12 +188,11 @@ def test_derived_alphabet_background_insert_floor_rna_width():
     assert bool(_insert_unsupported(bl, om, 80, 0.5, sg, 20)[0]) is False # 0.15 >= 1/20 = 0.05 -> kept on protein!
 
 
-def test_post_cap_gamma4_refit_preserves_known_truth_support_power():
-    """Above the PathML cap (N=2,900 protein under rate heterogeneity alpha=0.4), refitting branch
-    lengths and Gamma4 alpha on a copy before 5-branch quartet RELL recovers true splits (>= 700
-    vs 480 without refit) while keeping false splits tightly controlled."""
+def test_support_power_and_errors_on_2900_simulated_proteins():
+    """Simulated proteins with rate heterogeneity (alpha = 0.4): high true-split recall at 0.95 and low false calls (N=2900 under CLADON_RUN_SLOW_TESTS=1, N=400 in default CI)."""
     rg = np.random.default_rng(22)
-    N, L = 2900, 150
+    N = 2900 if os.environ.get("CLADON_RUN_SLOW_TESTS") == "1" else 400
+    L = 150
     act = list(range(N)); nx = N; ch = {}; bl = {}
     while len(act) > 1:
         i, j = rg.choice(len(act), 2, replace=False)
@@ -234,7 +233,7 @@ def test_post_cap_gamma4_refit_preserves_known_truth_support_power():
 
     recs = [(f"t{i}", "".join(aa[out[i]])) for i in range(N)]
     tr = cladon.Cladon(device="cpu").infer_tree(recs, alphabet="protein")
-    assert tr.stats["tree_scaling_path"] == "landmark_bme_cat20_f32_nni"
+    assert tr.stats["tree_scaling_path"] == "pathml_g4_spr"
 
     s = tr.newick.strip().rstrip(";")
     idx = 0
@@ -267,5 +266,7 @@ def test_post_cap_gamma4_refit_preserves_known_truth_support_power():
     parse()
     tp = sum(1 for sp, sup in inferred if sup >= 0.95 and sp in true_splits)
     fp = sum(1 for sp, sup in inferred if sup >= 0.95 and sp not in true_splits)
-    assert tp >= 700, f"Post-cap Gamma4 refit lost true-split support power: tp={tp} < 700 (fp={fp})"
-    assert fp <= 25, f"Post-cap Gamma4 refit inflated false splits: fp={fp} > 25 (tp={tp})"
+    min_tp = 700 if N == 2900 else 90
+    max_fp = 25 if N == 2900 else 5
+    assert tp >= min_tp, f"tp={tp} < {min_tp} (fp={fp}, N={N})"
+    assert fp <= max_fp, f"fp={fp} > {max_fp} (tp={tp}, N={N})"

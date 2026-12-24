@@ -1788,8 +1788,7 @@ struct MEAAlignResult {
 // Strictly banded O(M1 * W) MEA DP (never allocates dense 9*M1*M2 when banded!)
 // Reports `touched_band == true` whenever traceback hits an interior band boundary so caller can double width!
 static MEAAlignResult mea_dp_align_banded(
-    const BandedScores& C_band,
-    float tie_gap_open = -1e-4f
+    const BandedScores& C_band
 ) {
     MEAAlignResult out;
     const int M1 = C_band.L1, M2 = C_band.L2;
@@ -1832,11 +1831,11 @@ static MEAAlignResult mea_dp_align_banded(
     };
 
     dp[0] = 0.0f;
-    for (int j = 1; j <= r_hi[0]; ++j) { dp[j] = tie_gap_open; tb[j] = 3; }
+    for (int j = 1; j <= r_hi[0]; ++j) { dp[j] = 0.0f; tb[j] = 3; }
 
     for (int i = 1; i <= M1; ++i) {
         if (r_lo[i] == 0) {
-            dp[off[i]] = tie_gap_open;
+            dp[off[i]] = 0.0f;
             tb[off[i]] = 2;
         }
         int lo1 = C_band.jlo[i - 1] + 1;
@@ -1845,10 +1844,8 @@ static MEAAlignResult mea_dp_align_banded(
         int c_base = C_band.jlo[i - 1];
         for (int j = lo1; j <= hi1; ++j) {
             float v_diag = get_dp(i - 1, j - 1) + crow[(j - 1) - c_base];
-            float up_p = get_dp(i - 1, j);
-            float v_up = (up_p > NEG_INF * 0.5f) ? (up_p + (get_tb(i - 1, j) == 2 ? 0.0f : tie_gap_open)) : NEG_INF;
-            float lf_p = get_dp(i, j - 1);
-            float v_left = (lf_p > NEG_INF * 0.5f) ? (lf_p + (get_tb(i, j - 1) == 3 ? 0.0f : tie_gap_open)) : NEG_INF;
+            float v_up   = get_dp(i - 1, j);
+            float v_left = get_dp(i, j - 1);
 
             float best = v_diag;
             uint8_t dir = 1;

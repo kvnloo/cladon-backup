@@ -1,5 +1,6 @@
 """Reversible CTMC evolutionary models (LG/WAG/JTT/Q.pfam +F, 3Di, C20, empirical DNA/RNA GTR) & ML distances."""
 from __future__ import annotations
+import math
 import os
 from typing import Dict, List, Optional, Tuple
 import numpy as np
@@ -177,7 +178,8 @@ def build_reversible_dna_gtr(
             Ps = 0.5 * (Ps + Ps.T)
             ev, V = _det_eigh(Ps)
             ev = np.clip(ev, 0.05, 1.0)
-            logPs = _det_mm(V * np.log(ev)[None, :], V.T)
+            log_ev = np.array([math.log(x) for x in ev])      # np.log rounds differently on processors with AVX-512
+            logPs = _det_mm(V * log_ev[None, :], V.T)
             Q_raw = (isq[:, None] * logPs) * sq[None, :]
             R = Q_raw / np.maximum(p_marg[None, :], 1e-8)
             R = 0.5 * (R + R.T)

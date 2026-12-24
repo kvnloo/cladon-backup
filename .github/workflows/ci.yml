@@ -13,8 +13,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install --upgrade pip build twine pytest
+      - run: python -m pip install --upgrade pip build twine pytest pytest-xdist
       - run: python -W error -m build
       - run: twine check --strict dist/*
       - run: pip install dist/*.whl
-      - run: pytest -v tests/
+      - run: OMP_NUM_THREADS=2 pytest -n 2 -v tests/

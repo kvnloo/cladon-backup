@@ -223,7 +223,7 @@ def test_constant_margin_size_invariance_across_scales():
 
 
 def test_equilibrium_face_extreme_low_alpha_and_zero_rate_cpp():
-    """Direct C++ check of compute_5branch_rell_supports at alpha = 0.002 (extreme slow-rate underflow)
+    """Direct C++ check of the branch supports at alpha = 0.002 (extreme slow-rate underflow)
     and with an explicit r = 0 rate class: all supports finite and in [0, 1]."""
     gxx = shutil.which("g++")
     if gxx is None:
@@ -234,7 +234,7 @@ def test_equilibrium_face_extreme_low_alpha_and_zero_rate_cpp():
 #include <cstdio>
 #include <random>
 #include <vector>
-#include "cladon_pathml.hpp"
+#include "cladon_tree_search.hpp"
 int main() {
     using namespace cladon;
     using namespace cladon::pathml;
@@ -249,14 +249,15 @@ int main() {
     mod.alpha = 0.002;
     mod.rebuild();
     UnrootedTree T = build_fitch_mp_tree(N, M, 4, aln.data());
-    Pruner<4> pruner(data);
-    compute_5branch_rell_supports(pruner, T, mod);
+    TreeSearch<4> search(data);
+    auto fill = [&]() { search.engine.set(T, mod); const double ll = search.engine.posterior(); branch_supports(search.engine, T, ll, search.near_places(T, mod)); };
+    fill();
     for (const auto& e : T.edges) {
         if (!std::isfinite(e.support) || e.support < 0.0 || e.support > 1.0) return 2;
     }
     // Also test explicit rate[0] == 0.0 guard
     mod.rate[0] = 0.0;
-    compute_5branch_rell_supports(pruner, T, mod);
+    fill();
     for (const auto& e : T.edges) {
         if (!std::isfinite(e.support) || e.support < 0.0 || e.support > 1.0) return 3;
     }
@@ -334,9 +335,9 @@ def test_pathml_1t_vs_4t_byte_identical_with_hoisted_batches():
         assert o1 == o4, "1-thread vs 4-thread PathML output diverged!"
 
 
-def test_fourfit_final_trial_updates_best_ll_cpp():
-    """Verify FourFit::update records an improving 12th trial into z.ll and z.t before returning false,
-    preventing a mismatch between stored z.ll and the 12th-trial best_dl site vector in 5-branch RELL."""
+def test_rival_trees_are_fitted_to_the_best_trial_cpp():
+    """The damped Newton steps behind the supports keep every improving trial, halve a step that overshoots, and stop once no step promises more
+    than the tolerance."""
     gxx = shutil.which("g++")
     if gxx is None:
         pytest.skip("g++ unavailable")
@@ -344,38 +345,38 @@ def test_fourfit_final_trial_updates_best_ll_cpp():
     cpp = r"""
 #include <cmath>
 #include <cstdio>
-#include "cladon_pathml.hpp"
+#include "cladon_branch_support.hpp"
+using namespace cladon::pathml;
+// -100 + 40 log-likelihood units of a skewed one-peaked function of one length, best at 0.3; the reported curvature is ten times too flat
+static Info<1> value(double t) {
+    Info<1> v;
+    v.ll = -100.0 + 40.0 * (std::log(t / 0.3) - t / 0.3 + 1.0);
+    v.g[0] = 40.0 * (1.0 / t - 1.0 / 0.3);
+    v.h[0][0] = 4.0 / (t * t);
+    return v;
+}
 int main() {
-    using namespace cladon;
-    using namespace cladon::pathml;
-    UnrootedTree T;
-    T.N = 4;
-    T.edges = {{0, 4, 0.1, 1.0}, {1, 4, 0.1, 1.0}, {4, 5, 0.1, 1.0}, {2, 5, 0.1, 1.0}, {3, 5, 0.1, 1.0}};
-    T.rebuild_adj();
-    Graph g; g.reset(T);
-    FourFit z(g, T, 0, 2, 1);
-    for (int k = 1; k <= 12; ++k) {
-        Info<5> v;
-        v.ll = -100.0 + (double)k;
-        for (int i = 0; i < 5; ++i) { v.g[i] = 1.0; v.h[i][i] = 10.0; }
-        z.next = {0.1 + 0.01 * k, 0.1, 0.1, 0.1, 0.05};
-        bool cont = z.update(v, 1e-6);
-        if (k < 12 && !cont) return 2;
-        if (k == 12 && cont) return 3;
+    Ascent<1> z;
+    z.next = {0.05};
+    double top = -1e300;
+    int trials = 0;
+    for (bool more = true; more && trials < 200; ++trials) {
+        Info<1> v = value(z.next[0]);
+        top = std::max(top, v.ll);
+        more = z.update(v, 1e-6, 1e-7);
+        if (z.value != top) return 2;                       // the best trial is never dropped
+        if (std::fabs(value(z.best[0]).ll - z.value) > 1e-9) return 3;
     }
-    if (std::fabs(z.ll - (-88.0)) > 1e-12) {
-        std::fprintf(stderr, "FAIL: 12th trial dropped! z.ll=%.12f expected=-88.0\n", z.ll);
-        return 4;
-    }
-    if (std::fabs(z.t[0] - 0.22) > 1e-12) return 5;
-    std::printf("OK_FOURFIT_12TH_TRIAL\n");
+    if (trials >= 200) return 4;
+    if (std::fabs(z.best[0] - 0.3) > 2e-3) { std::fprintf(stderr, "stopped at %.6f\n", z.best[0]); return 5; }
+    std::printf("OK_ASCENT %d\n", trials);
     return 0;
 }
 """
     with tempfile.TemporaryDirectory() as td:
-        src = os.path.join(td, "t_ff12.cpp")
-        exe = os.path.join(td, "t_ff12")
+        src = os.path.join(td, "t_ascent.cpp")
+        exe = os.path.join(td, "t_ascent")
         open(src, "w").write(cpp)
         subprocess.run([gxx, "-O2", "-std=c++20", "-fopenmp", f"-I{inc}", src, "-o", exe], check=True)
         out = subprocess.run([exe], capture_output=True, text=True, check=True)
-        assert "OK_FOURFIT_12TH_TRIAL" in out.stdout
+        assert "OK_ASCENT" in out.stdout

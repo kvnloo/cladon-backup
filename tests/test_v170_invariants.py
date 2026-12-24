@@ -161,17 +161,35 @@ int main() {
         assert rel_err < 1e-4, f"Straddling alpha={lbl} gradient rel_err={rel_err}"
 
 
-def test_wavetile_narrow_n_under_glibcxx_assertions_cpp():
-    """Verify outer-chunked WaveTile never triggers std::clamp(val, 64, I) UB when I < 64
-    under hardened libstdc++ (-D_GLIBCXX_ASSERTIONS) on a wide N = 12 < 67 alignment."""
-    import os, subprocess, tempfile
-    native_dir = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    cpp = r"""
+def _run_cpp(cpp, *flags, edit=None):
+    """Compiles a small program against the installed headers (optionally edited copies) and returns its output lines."""
+    import os, shutil, subprocess, tempfile
+    if shutil.which("g++") is None:
+        pytest.skip("g++ unavailable")
+    native = os.path.join(os.path.dirname(cladon.__file__), "_native")
+    with tempfile.TemporaryDirectory() as td:
+        if edit:
+            for fn in os.listdir(native):
+                if fn.endswith(".hpp"):
+                    text = open(os.path.join(native, fn)).read()
+                    for old, new in edit.get(fn, []):
+                        assert text.count(old) == 1, old
+                        text = text.replace(old, new)
+                    open(os.path.join(td, fn), "w").write(text)
+            native = td
+        src, exe = os.path.join(td, "t.cpp"), os.path.join(td, "t")
+        open(src, "w").write(cpp)
+        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", *flags, f"-I{native}", src, "-o", exe], check=True)
+        return subprocess.run([exe], capture_output=True, text=True, check=True).stdout.strip().splitlines()
+
+
+def test_supports_of_few_long_sequences_under_glibcxx_assertions_cpp():
+    """Twelve taxa and 50,000 sites: far more site patterns than branches, checked with hardened containers."""
+    out = _run_cpp(r"""
 #include <cstdio>
-#include <vector>
 #include <random>
-#include "cladon_phylo_core.hpp"
-#include "cladon_pathml.hpp"
+#include <vector>
+#include "cladon_tree_search.hpp"
 int main() {
     int N = 12, M = 50000;
     std::mt19937_64 rg(17067);
@@ -186,104 +204,65 @@ int main() {
     mod.alpha = 1.0; mod.rebuild();
     cladon::pathml::Data<4> data(N, M, aln.data());
     cladon::UnrootedTree T = cladon::build_fitch_mp_tree(N, 500, 4, aln.data());
-    cladon::pathml::Pruner<4> pr(data);
-    cladon::pathml::compute_5branch_rell_supports(pr, T, mod);
+    cladon::pathml::TreeSearch<4> search(data);
+    search.engine.set(T, mod);
+    const double ll = search.engine.posterior();
+    cladon::pathml::branch_supports(search.engine, T, ll, search.near_places(T, mod));
     std::printf("OK P=%d edges=%zu\n", data.p, T.edges.size());
-    return 0;
 }
-"""
-    with tempfile.TemporaryDirectory() as td:
-        src_p = os.path.join(td, "t_wt_assert.cpp"); exe_p = os.path.join(td, "t_wt_assert")
-        open(src_p, "w").write(cpp)
-        subprocess.run(
-            ["g++", "-O2", "-std=c++20", "-D_GLIBCXX_ASSERTIONS", f"-I{native_dir}", src_p, "-o", exe_p],
-            check=True,
-        )
-        p = subprocess.run([exe_p], capture_output=True, text=True, check=True)
-        assert "OK P=" in p.stdout, p.stdout + p.stderr
+""", "-D_GLIBCXX_ASSERTIONS")
+    assert out and out[0].startswith("OK P=")
 
 
-def test_wavetile_streamed_4arm_eq_matches_sectorsweep_cpp():
-    """Verify the streamed WaveTile support path (forced via tiny sector budget) matches
-    SectorSweep bit-identically with active 4-arm-cut equilibrium lifting on saturated 4-clade data."""
-    import os, subprocess, tempfile
-    native_dir = os.path.join(os.path.dirname(cladon.__file__), "_native")
-    # Build two tiny C++ executables from the exact same header: normal (SectorSweep) and forced WaveTile
-    # (reducing SECTOR_BUDGET_BYTES to 1.0 in a temporary copy of the header so WaveTile runs on the exact same saturated 4-clade input!).
+def test_supports_do_not_depend_on_the_group_size_and_reject_saturated_centres_cpp():
+    """Four unrelated clades joined at one point: a few places looked at together give the same supports as all at once, and at most
+    four of twenty arbitrary central splits reach 0.95."""
     cpp = r"""
 #include <cstdio>
-#include <cmath>
-#include <vector>
 #include <random>
-#include "cladon_phylo_core.hpp"
-#include "cladon_pathml.hpp"
+#include <vector>
+#include "cladon_tree_search.hpp"
 int main() {
-    int N = 16, M = 300;
+    const int N = 16, M = 300;
+    std::vector<double> pi(4, 0.25), evals, U, Ui;
     cladon::pathml::Model<4> mod;
     mod.pi.fill(0.25); mod.R.fill(1.0);
     for (int i = 0; i < 4; ++i) mod.R[i * 4 + i] = 0.0;
     mod.alpha = 1.0; mod.rebuild();
-    int fp2v2 = 0, tot2v2 = 0;
+    const int extra = 0;
+    int wrong = 0, central = 0;
     for (int rep = 0; rep < 20; ++rep) {
         std::mt19937_64 rg(77000 + rep);
         std::vector<uint8_t> aln((size_t)N * M);
-        for (int cl = 0; cl < 4; ++cl) {
+        for (int c = 0; c < 4; ++c) {
             std::vector<uint8_t> anc(M);
             for (int j = 0; j < M; ++j) anc[j] = rg() & 3;
             for (int k = 0; k < 4; ++k)
-                for (int j = 0; j < M; ++j)
-                    aln[(size_t)(cl * 4 + k) * M + j] = ((rg() % 100) < 5) ? (rg() & 3) : anc[j];
+                for (int j = 0; j < M; ++j) aln[(size_t)(c * 4 + k) * M + j] = ((rg() % 100) < 5) ? (rg() & 3) : anc[j];
         }
-        cladon::UnrootedTree T = cladon::build_fitch_mp_tree(N, M, 4, aln.data());
-        double o_ll = 0.0, o_a = 1.0; int o_nni = 0, o_spr = 0; cladon::CTMCEigen o_eig;
-        cladon::pathml::run_pathml_tree<4>(T, N, M, aln.data(), mod.eig, 1.0, o_ll, o_a, o_nni, o_spr, o_eig);
-        double ssum = 0.0;
+        const auto best = cladon::pathml::infer_ml_tree<4>(N, M, aln.data(), 1, &extra, mod.eig.pi.data(), mod.eig.evals.data(), mod.eig.U.data(), mod.eig.Uinv.data());
+        const auto& T = best.tree;
         for (const auto& e : T.edges) {
-            if (e.u >= N && e.v >= N) {
-                ssum += e.support;
-                // Print each internal edge support for exact cross-schedule parity
-                std::printf("%.6f ", e.support);
-                // Detect 8v8 central 2v2 splits via leaf count on one side
-                std::vector<int> vis(2 * N - 2, 0), st = {e.u};
-                vis[e.u] = 1; vis[e.v] = 1; int nleaf = 0; int cmask = 0;
-                while (!st.empty()) {
-                    int x = st.back(); st.pop_back();
-                    if (x < N) { ++nleaf; cmask |= (1 << (x / 4)); }
-                    for (int k = 0; k < (x < N ? 1 : 3); ++k) { int nb = T.adj_node[3 * x + k]; if (nb >= 0 && !vis[nb]) { vis[nb] = 1; st.push_back(nb); } }
-                }
-                if (nleaf == 8 && __builtin_popcount(cmask) == 2) {
-                    ++tot2v2;
-                    if (e.support >= 0.95) ++fp2v2;
-                }
+            if (e.u < N || e.v < N) continue;
+            std::printf("%.6f ", e.support);
+            std::vector<int> seen(2 * N - 2, 0), stack = {e.u};
+            seen[e.u] = seen[e.v] = 1;
+            int leaves = 0, clades = 0;
+            while (!stack.empty()) {
+                const int x = stack.back(); stack.pop_back();
+                if (x < N) { ++leaves; clades |= 1 << (x / 4); }
+                for (int k = 0; k < (x < N ? 1 : 3); ++k) { const int y = T.adj_node[3 * x + k]; if (y >= 0 && !seen[y]) { seen[y] = 1; stack.push_back(y); } }
             }
+            if (leaves == 8 && __builtin_popcount(clades) == 2) { ++central; wrong += e.support >= 0.95; }
         }
         std::printf("\n");
     }
-    std::printf("SUMMARY %d %d\n", fp2v2, tot2v2);
-    return 0;
+    std::printf("SUMMARY %d %d\n", wrong, central);
 }
 """
-    with tempfile.TemporaryDirectory() as td:
-        hdr_dir = os.path.join(td, "wt_inc"); os.makedirs(hdr_dir)
-        for fn in os.listdir(native_dir):
-            if fn.endswith(".hpp"):
-                txt = open(os.path.join(native_dir, fn)).read()
-                if fn == "cladon_pathml.hpp":
-                    txt = txt.replace(
-                        "const bool local = (grouped_bytes <= std::max(streamed_bytes, SECTOR_BUDGET_BYTES));",
-                        "const bool local = false;",
-                        1,
-                    )
-                    # Also force multi-chunk outer loop (E_OUTER <= 4) so multi-chunk RNG state reset is exercised!
-                    txt = txt.replace("std::min(64, I), I);", "1, std::min(4, I));", 1)
-                open(os.path.join(hdr_dir, fn), "w").write(txt)
-        src_p = os.path.join(td, "t_wt.cpp"); e_sec = os.path.join(td, "e_sec"); e_wt = os.path.join(td, "e_wt")
-        open(src_p, "w").write(cpp)
-        subprocess.run(["g++", "-O2", "-std=c++20", "-D_GLIBCXX_ASSERTIONS", f"-I{native_dir}", src_p, "-o", e_sec], check=True)
-        subprocess.run(["g++", "-O2", "-std=c++20", "-D_GLIBCXX_ASSERTIONS", f"-I{hdr_dir}", src_p, "-o", e_wt], check=True)
-        o_sec = subprocess.run([e_sec], capture_output=True, text=True, check=True).stdout.strip().splitlines()
-        o_wt  = subprocess.run([e_wt],  capture_output=True, text=True, check=True).stdout.strip().splitlines()
-        assert o_sec == o_wt, f"WaveTile != SectorSweep! sec={o_sec[-1]} wt={o_wt[-1]}"
-        parts = o_wt[-1].split()
-        fp, tot = int(parts[1]), int(parts[2])
-        assert tot >= 10 and fp <= 4, f"WaveTile 4-arm-cut eq failed to suppress saturated 2v2 false splits: {fp}/{tot}"
+    whole = _run_cpp(cpp, "-D_GLIBCXX_ASSERTIONS")
+    parts = _run_cpp(cpp, "-D_GLIBCXX_ASSERTIONS", edit={"cladon_branch_support.hpp": [
+        ("constexpr size_t GROUP = size_t(1) << 25;", "constexpr size_t GROUP = 5000;"), ("engine.move.size() < 2 * (size_t)g.E", "engine.move.size() < 7")]})
+    assert whole == parts
+    wrong, central = map(int, whole[-1].split()[1:])
+    assert central >= 10 and wrong <= 4, whole[-1]

@@ -1433,14 +1433,20 @@ class Cladon:
         if alphabet == "auto":
             alphabet = detect_alphabet(seqs_raw)
 
-        if homologous is False:
+        def _star(flag: str) -> PhyloResult:
+            """Unresolved tree for alignments that carry no information about it."""
             def _q(nm: str) -> str:
                 if not nm or any(c <= " " or c in "():,;[]'\"" for c in nm):
                     return "'" + nm.replace("'", "''") + "'"
                 return nm
             star = "(" + ",".join(f"{_q(nm)}:0.000001" for nm in sorted(names_raw)) + ");"
-            return PhyloResult(newick=star, loglik=0.0, c_hac=1.0, gamma_alpha=float("nan"), homologous=False,
-                               stats={"time_s": round(time.perf_counter() - t0, 4), "collapsed_null_star": 1})
+            return PhyloResult(newick=star, loglik=0.0, c_hac=1.0, gamma_alpha=float("nan"), homologous=homologous,
+                               stats={"time_s": round(time.perf_counter() - t0, 4), flag: 1})
+
+        if homologous is False:
+            return _star("collapsed_null_star")
+        if seqs_raw and not seqs_raw[0]:
+            return _star("no_columns")
 
         distinguish_ambig = bool(use_indel_model)
 
@@ -1522,8 +1528,8 @@ class Cladon:
                         r += 1
             col_struct_cls = np.ascontiguousarray(np.argmax(col_q3, axis=1), dtype=np.int32)
 
-        dist_init = None
-        if N <= 512 and M > 0:
+        dist_init = None   # only two taxa and the optional models start from distances
+        if M > 0 and (N == 2 or (N <= 512 and (use_indel_model or use_c20_model))):
             dist_init = np.ascontiguousarray(
                 compute_ml_distance_matrix(aln_u8, S_dim, pi_init, ev_init, U_init, Uinv_init), dtype=np.float64
             )

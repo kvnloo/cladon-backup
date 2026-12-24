@@ -301,13 +301,24 @@ struct UnrootedTree {
             int k = std::snprintf(num_buf, sizeof(num_buf), "%.6f", x);
             if (k > 0) dst.append(num_buf, (size_t)k);
         };
+        auto append_bl = [&](std::string& dst, double x) {
+            if (!(x > 0.0)) { append_f6(dst, 0.0); return; }
+            if (x >= 1e-4) { append_f6(dst, x); return; }
+            int k = std::snprintf(num_buf, sizeof(num_buf), "%.10f", x);
+            if (k > 0) {
+                int dot = 0;
+                while (dot < k && num_buf[dot] != '.') ++dot;
+                while (k > dot + 7 && num_buf[k - 1] == '0') --k;
+                dst.append(num_buf, (size_t)k);
+            }
+        };
         if (N == 2) {
             std::string out = "(";
             out += quote_newick_name(names[0]); out.push_back(':');
-            append_f6(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
+            append_bl(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
             out.push_back(',');
             out += quote_newick_name(names[1]); out.push_back(':');
-            append_f6(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
+            append_bl(out, edges.empty() ? 0.05 : edges[0].length * 0.5);
             out += ");";
             return out;
         }
@@ -367,7 +378,7 @@ struct UnrootedTree {
         // Canonical top-level ordering: leaf 0 always has min_leaf 0 (first), then r_sub sorted by min_leaf!
         out += quote_newick_name(names[0]);
         out.push_back(':');
-        append_f6(out, std::max(1e-6, edges[root_e].length));
+        append_bl(out, edges[root_e].length);
 
         if (rc == 2 && min_leaf[r_sub[1]] < min_leaf[r_sub[0]]) {
             std::swap(r_sub[0], r_sub[1]);
@@ -384,11 +395,11 @@ struct UnrootedTree {
                 Frame& fr = stk.back();
                 int u = fr.u;
                 int ie = inc_e[u];
-                double bl = std::max(1e-6, edges[ie].length);
+                double bl = std::max(0.0, edges[ie].length);
                 if (u < N) {
                     out += quote_newick_name(names[u]);
                     out.push_back(':');
-                    append_f6(out, bl);
+                    append_bl(out, bl);
                     stk.pop_back();
                 } else if (fr.state == 0) {
                     fr.collapsed = collapse_zero && (edges[ie].support < min_support || bl <= 1.5e-5);
@@ -406,7 +417,7 @@ struct UnrootedTree {
                         out.push_back(')');
                         append_f6(out, edges[ie].support);
                         out.push_back(':');
-                        append_f6(out, bl);
+                        append_bl(out, bl);
                     }
                     stk.pop_back();
                 }
@@ -1513,7 +1524,8 @@ struct PhyloMLEngine {
         const uint8_t* aln,           // [N * M]
         const double* gamma_col,      // [M] or nullptr
         const int* col_struct_cls = nullptr, // optional [M] dominant 3Di state for C20
-        const int* col_rate_cls = nullptr    // optional [M] CAT8 rate class in 0..7
+        const int* col_rate_cls = nullptr,   // optional [M] CAT8 rate class in 0..7
+        bool build_indels = false            // build auxiliary indel patterns only when use_indel_model is enabled
     ) {
         N = n_taxa; M = n_cols; S = n_states;
         is_dna = (S == 4);
@@ -1578,7 +1590,13 @@ struct PhyloMLEngine {
         }
 
         // Build internal-only run-length-conserved indel patterns (terminal overhangs strictly coded as '?' = 2!)
-        setup_internal_indels(aln);
+        if (build_indels) {
+            setup_internal_indels(aln);
+        } else {
+            has_aux_indel = false;
+            M_ind = 0;
+            indel_w.clear(); indel_data.clear();
+        }
     }
 
     void setup_internal_indels(const uint8_t* aln) {

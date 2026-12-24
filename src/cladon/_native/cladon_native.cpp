@@ -2,7 +2,7 @@
 #include "cladon_encoder.hpp"
 #include "cladon_msa_core.hpp"
 #include "cladon_phylo_core.hpp"
-#include "cladon_pathml.hpp"
+#include "cladon_tree_search.hpp"
 #include <mutex>
 #include <memory>
 #include <cstring>
@@ -1339,7 +1339,7 @@ int cladon_run_msa(
                 }
             }
 
-            res = mea_dp_align_banded(C_band, -1e-4f);
+            res = mea_dp_align_banded(C_band);
             if (!use_band || full || !res.touched_band) break;
             // Double band width until path does not touch band boundary or falls back to full width!
             int max_m = std::max(M1, M2);
@@ -2031,15 +2031,16 @@ int cladon_msa_copy_result(int32_t* out_aln_pos, float* out_col_gamma) {
     return 0;
 }
 
-// Unified CLADON v1.1.0 Phylogenetic Inference (recursive sqrt(N) landmarks + linear-time profile BME-NNI+SPR
-// + BIC protein matrix selection + lean uint8-tip/FP32 CLVs + Gamma/mu_indel optimization at ALL N + unbiased supports!)
+// Maximum-likelihood tree with branch supports. Nucleotide and protein alignments of every size take the same search
+// (cladon_tree_search.hpp); the optional indel channel and the optional structure-aware 20-class mixture use the engine of
+// cladon_phylo_core.hpp, which starts from distance trees.
 int cladon_infer_tree(
     int N, int M, int S_dim,
     const uint8_t* aln,
     const double* col_gamma,
     const int* col_struct_cls,
-    const double* dist_init,
-    int n_cand_models,            // >= 1; if > 1, runs fast BIC model selection on initial tree!
+    const double* dist_init,      // [N * N], for N = 2 and the optional models
+    int n_cand_models,            // >= 1; the best is chosen by BIC
     const int* cand_extra_params, // [n_cand_models] extra free params for BIC (0 for LG/WAG/JTT/Q.pfam, 19 for +F)
     const double* cand_pi,        // [n_cand_models * S_dim]
     const double* cand_ev,        // [n_cand_models * S_dim]
@@ -2067,6 +2068,30 @@ int cladon_infer_tree(
         return 0;
     }
 
+    const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
+    PhyloMLEngine eng;
+    if (use_indel_model) eng.setup_patterns(N, M, S_dim, aln, col_gamma, nullptr, nullptr, true); // are there informative gaps?
+    if (!has_c20_req && !eng.has_aux_indel && (S_dim == 4 || S_dim == 20)) try {
+        eng = PhyloMLEngine{};
+        auto infer = [&](auto states) {
+            return cladon::pathml::infer_ml_tree<decltype(states)::value>(N, M, aln, n_cand_models, cand_extra_params, cand_pi, cand_ev, cand_U, cand_Uinv);
+        };
+        const auto best = S_dim == 4 ? infer(std::integral_constant<int, 4>{}) : infer(std::integral_constant<int, 20>{});
+        g_last_phylo.newick = best.tree.to_newick(names, collapse_polytomies != 0, min_support_collapse);
+        g_last_phylo.loglik = best.ll;
+        g_last_phylo.c_hac = 1.0;
+        g_last_phylo.gamma_alpha = best.alpha;
+        g_last_phylo.mu_indel = 0.0;
+        g_last_phylo.n_nni = best.interchanges;
+        g_last_phylo.n_spr = best.regrafts;
+        g_last_phylo.best_model_idx = best.model;
+        g_last_phylo.used_pathml = 1;
+        g_last_phylo.used_R = 4;
+        return 0;
+    } catch (const std::exception&) {
+        return 1;
+    }
+
     // 1. Initial Tree: exact BIONJ (N <= 1200) or recursive sqrt(N) Landmark-BIONJ (N > 1200)
     UnrootedTree T;
     if (dist_init && N <= 1200) {
@@ -2091,7 +2116,6 @@ int cladon_infer_tree(
         std::fflush(stage_fp);
         stage_tprev = now;
     };
-    PhyloMLEngine eng;
     eng.stage_log_fp = stage_fp;
     eng.stage_t0 = stage_t0;
     auto load_cand = [&](int cid) {
@@ -2178,35 +2202,14 @@ int cladon_infer_tree(
         }
     }
 
-    // Compute site-pattern count P first so PathML's TRUE tiled resident working-set budget
-    // (pml_work_bytes <= 1,536 MiB; TILE = 16 patterns per thread) is checked BEFORE setting eng.R!
-    const bool has_c20_req = (use_c20_model && S_dim == 20 && c20_pi && col_struct_cls);
-    const size_t pml_mat_bytes = (size_t)(2 * N) * 4ULL * (size_t)S_dim * (size_t)S_dim * sizeof(double);
-    const bool pre_pathml = (!has_c20_req && N >= 4 && N <= 8000 &&
-                             (S_dim == 4 || S_dim == 20) && pml_mat_bytes <= (96ULL << 20));
-    bool use_cat8 = (!pre_pathml && large_n && !col_rate_cls.empty() && !has_c20_req);
+    const bool use_cat8 = (large_n && !col_rate_cls.empty() && !has_c20_req);
     eng.setup_patterns(
         N, M, S_dim, aln, col_gamma,
-        (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
-        use_cat8 ? col_rate_cls.data() : nullptr
+        has_c20_req ? col_struct_cls : nullptr,
+        use_cat8 ? col_rate_cls.data() : nullptr,
+        use_indel_model != 0
     );
-    if (!use_indel_model) eng.has_aux_indel = false;
-    const size_t n_thr_est = 8ULL; // fixed 8-thread reference preserves 1t==8t engine-dispatch invariance & non-OMP portability
-    const size_t pat_bytes = (size_t)N * (size_t)eng.P; // Data<S>::obs is uint8_t[N * P]
-    const size_t buf_per_thr = 2ULL * (size_t)(2 * N - 3) * 4ULL * (size_t)S_dim * 16ULL * sizeof(double) + pml_mat_bytes;
-    const size_t rell_bytes = 1112ULL * (size_t)eng.P * sizeof(float);
-    const size_t pml_work_bytes = pat_bytes + pml_mat_bytes + n_thr_est * buf_per_thr + rell_bytes + (48ULL << 20);
-    const bool may_pathml = (pre_pathml && !eng.has_aux_indel && pml_work_bytes <= (1536ULL << 20));
-    if (!may_pathml && !use_cat8 && large_n && !col_rate_cls.empty() && !has_c20_req) {
-        use_cat8 = true;
-        eng.setup_patterns(
-            N, M, S_dim, aln, col_gamma,
-            (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
-            col_rate_cls.data()
-        );
-        if (!use_indel_model) eng.has_aux_indel = false;
-    }
-    eng.R = may_pathml ? 4 : (use_cat8 ? 1 : (large_n ? 2 : 4));
+    eng.R = use_cat8 ? 1 : (large_n ? 2 : 4);
     eng.has_cat8 = use_cat8;
     if (use_cat8) eng.cat8_rates = cat8_rates;
     PhyloMLEngine::make_gamma4_rates(alpha_init, eng.cat_rates, eng.cat_weights, eng.R);
@@ -2227,72 +2230,25 @@ int cladon_infer_tree(
     if (N > 1200) {
         bme_refine_large_tree(T, M, S_dim, aln, &eng.model, 4, 10, alpha_init);
     }
-
-    // Boost-free PathML Gamma4 search gated by N <= 8,000, pml_mat_bytes <= 96 MiB, and true tiled working set <= 1,536 MiB
-    // (admits DNA up to N = 8,000 and protein up to ~2,790 under 1,536 MiB; skips legacy eng.alloc_clvs completely to save 0.5-2.5 GB RAM!).
-    const bool run_pathml = (may_pathml && !eng.has_c20 && !eng.has_aux_indel && eng.R == 4);
-    if (!run_pathml) {
-        if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
-            eng.use_f32_clv = true;
-        }
-        eng.alloc_clvs(T);
+    if (!eng.use_f32_clv && (size_t)(2 * N) * 2ULL * (size_t)eng.P * (size_t)eng.R * (size_t)S_dim * sizeof(double) > (2ULL << 30)) {
+        eng.use_f32_clv = true;
     }
+    eng.alloc_clvs(T);
 
-    // 4. For N <= 1200, run BIC model selection on the start tree (via tiled PathML Pruner when run_pathml is active!).
+    // 4. For N <= 1200, run BIC model selection on the start tree.
     if (N <= 1200 && n_cand_models > 1 && !eng.has_c20) {
-        if (run_pathml) {
-            if (S_dim == 4)
-                best_cid = cladon::pathml::select_bic_model_pathml<4>(T, N, M, aln, n_cand_models, cand_pi, cand_ev, cand_U, cand_Uinv, cand_extra_params, alpha_init);
-            else
-                best_cid = cladon::pathml::select_bic_model_pathml<20>(T, N, M, aln, n_cand_models, cand_pi, cand_ev, cand_U, cand_Uinv, cand_extra_params, alpha_init);
-            load_cand(best_cid);
-        } else {
-            double best_bic = 1e300;
-            double logM = std::log((double)std::max(2, M));
-            for (int cid = 0; cid < n_cand_models; ++cid) {
-                load_cand(cid);
-                eng.invalidate_all();
-                double ll_c = eng.edge_loglik(T, 0, T.edges[0].length);
-                int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
-                double bic = -2.0 * ll_c + (double)k_ex * logM;
-                if (bic < best_bic) { best_bic = bic; best_cid = cid; }
-            }
-            load_cand(best_cid);
+        double best_bic = 1e300;
+        double logM = std::log((double)std::max(2, M));
+        for (int cid = 0; cid < n_cand_models; ++cid) {
+            load_cand(cid);
             eng.invalidate_all();
+            double ll_c = eng.edge_loglik(T, 0, T.edges[0].length);
+            int k_ex = cand_extra_params ? cand_extra_params[cid] : 0;
+            double bic = -2.0 * ll_c + (double)k_ex * logM;
+            if (bic < best_bic) { best_bic = bic; best_cid = cid; }
         }
-    }
-    if (run_pathml) {
-        if (N > 128 && N <= 1200) {
-            bme_refine_large_tree(T, M, S_dim, aln, &eng.model, (N > 1000) ? 4 : 2, 8, alpha_init);
-        }
-        double pml_ll = 0.0, pml_alpha = 1.0;
-        int pml_nni = 0, pml_spr = 0;
-        CTMCEigen pml_eig = eng.model;
-        if (S_dim == 4) {
-            cladon::pathml::run_pathml_tree<4>(T, N, M, aln, eng.model, 1.0, pml_ll, pml_alpha, pml_nni, pml_spr, pml_eig);
-        } else {
-            cladon::pathml::run_pathml_tree<20>(T, N, M, aln, eng.model, 1.0, pml_ll, pml_alpha, pml_nni, pml_spr, pml_eig);
-        }
-        eng.model = pml_eig;
-        PhyloMLEngine::make_gamma4_rates(pml_alpha, eng.cat_rates, eng.cat_weights, eng.R);
+        load_cand(best_cid);
         eng.invalidate_all();
-        double final_ll = pml_ll;
-        double c_hac = 1.0;
-        g_last_phylo = LastPhyloResult{};
-        g_last_phylo.newick = T.to_newick(names, collapse_polytomies != 0, min_support_collapse);
-        g_last_phylo.loglik = final_ll;
-        g_last_phylo.c_hac = c_hac;
-        g_last_phylo.gamma_alpha = pml_alpha;
-        g_last_phylo.mu_indel = 0.0;
-        g_last_phylo.n_nni = pml_nni;
-        g_last_phylo.n_spr = pml_spr;
-        g_last_phylo.used_c20 = 0;
-        g_last_phylo.used_indel = 0;
-        g_last_phylo.best_model_idx = best_cid;
-        g_last_phylo.used_pathml = 1;
-        g_last_phylo.used_R = 4;
-        if (stage_fp) std::fclose(stage_fp);
-        return 0;
     }
 
     if (N > 128 && N <= 1200) {
@@ -2390,9 +2346,9 @@ int cladon_infer_tree(
                     eng.setup_patterns(
                         N, M, S_dim, aln, col_gamma,
                         (use_c20_model && S_dim == 20 && col_struct_cls) ? col_struct_cls : nullptr,
-                        new_cls.data()
+                        new_cls.data(),
+                        use_indel_model != 0
                     );
-                    if (!use_indel_model) eng.has_aux_indel = false;
                     eng.alloc_clvs(T);
                     cur_ll = eng.edge_loglik(T, 0, T.edges[0].length);
                     continue;
@@ -2479,33 +2435,19 @@ int cladon_infer_tree(
 
     int fin_it = large_n ? 2 : 4;
     for (int e = 0; e < (int)T.edges.size(); ++e) cur_ll = eng.optimize_branch(T, e, fin_it);
-    const double saved_mu_indel = eng.mu_indel;
-    const int saved_used_c20 = eng.has_c20 ? 1 : 0;
-    const int saved_used_indel = eng.has_aux_indel ? 1 : 0;
-    const int saved_used_R = eng.R;
-    double c_hac = 1.0;
-    if (N >= 4 && !eng.has_c20 && !eng.has_aux_indel) {
-        // Unified 4-arm-cut equilibrium-lifted 5-branch quartet RELL support across ALL N:
-        // release legacy CLVs first so bounded-RAM SectorSweep/WaveTile never stacks peak memory!
-        CTMCEigen sup_eig = eng.model;
-        eng = PhyloMLEngine{};
-        if (S_dim == 4) cladon::pathml::compute_5branch_rell_supports_standalone<4>(T, N, M, aln, sup_eig, best_alpha);
-        else cladon::pathml::compute_5branch_rell_supports_standalone<20>(T, N, M, aln, sup_eig, best_alpha);
-    } else {
-        c_hac = eng.compute_hac_and_supports(T);
-    }
+    double c_hac = eng.compute_hac_and_supports(T);
 
     g_last_phylo.newick = T.to_newick(names, collapse_polytomies != 0, min_support_collapse);
     g_last_phylo.loglik = cur_ll;
     g_last_phylo.c_hac = c_hac;
     g_last_phylo.gamma_alpha = best_alpha;
-    g_last_phylo.mu_indel = saved_mu_indel;
+    g_last_phylo.mu_indel = eng.mu_indel;
     g_last_phylo.n_nni = tot_nni;
     g_last_phylo.n_spr = tot_spr;
-    g_last_phylo.used_c20 = saved_used_c20;
-    g_last_phylo.used_indel = saved_used_indel;
+    g_last_phylo.used_c20 = eng.has_c20 ? 1 : 0;
+    g_last_phylo.used_indel = eng.has_aux_indel ? 1 : 0;
     g_last_phylo.used_pathml = 0;
-    g_last_phylo.used_R = saved_used_R;
+    g_last_phylo.used_R = eng.R;
     if (stage_fp) { log_stage("support_and_done", cur_ll, tot_nni, tot_spr); std::fclose(stage_fp); }
     return 0;
 }

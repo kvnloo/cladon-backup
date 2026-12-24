@@ -131,7 +131,7 @@ def test_pathml_dna_and_protein_col_row_rc_invariance_exact():
 
 def test_finite_branch_star_polytomy_guard_calibrated():
     """Mutant-verified test: finite-branch DNA stars (5x32t) stay <= 2% false splits at >= 0.95
-    (fails if the zero-length polytomy numerical-resolution guard in compute_5branch_rell_supports is removed)."""
+    (fails if ties count as support)."""
     cl = cladon.Cladon(device="cpu")
     dna = np.array(list("ACGT"))
     rng = np.random.default_rng(2560)
@@ -335,30 +335,30 @@ def test_indel_dna_large_n_uses_r2_not_r4():
     assert tr.stats["used_indel"] == 1
 
 
-def test_over_budget_dna_uses_legacy_r2_not_g4():
-    """Tiled PathML admission: N = 8,050 DNA (> 8,000 cap) routes to legacy Gamma2 (R = 2),
-    N = 3,100 protein (pml_work_bytes > 1,536 MiB) routes to legacy CAT20 (R = 1), and a wide
-    64 x 60,000 binary DNA tree (P > 30,000 patterns) fits inside PathML (R = 4) cleanly."""
+def test_every_size_takes_the_same_search():
+    """No size limit switches models or searches: thousands of short DNA and protein sequences and a very wide alignment all report the
+    four-category Gamma search."""
     cl = cladon.Cladon(device="cpu")
     dna = np.array(list("ACGT"))
     aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
-
-    # 1. Above N = 8,000 DNA cap -> legacy Gamma2 (R = 2), never legacy Gamma4!
     rng = np.random.default_rng(15177)
-    anc = rng.choice(dna, 16)
-    recs_d = [(f"d{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(dna, 16), anc))) for i in range(8050)]
-    tr_d = cl.infer_tree(recs_d, alphabet="dna")
-    assert tr_d.stats["tree_scaling_path"] == "landmark_bme_g2_f32_nni"
-    assert tr_d.stats["n_rate_categories"] == 2
+    def _sim_tree(letters, count, L_sim):
+        def _rec(ids, seq):
+            if len(ids) == 1:
+                return [(f"x{ids[0]:04d}", "".join(seq))]
+            m = len(ids) // 2
+            s1 = seq.copy(); k1 = rng.random(L_sim) < 0.03; s1[k1] = rng.choice(letters, int(k1.sum()))
+            s2 = seq.copy(); k2 = rng.random(L_sim) < 0.03; s2[k2] = rng.choice(letters, int(k2.sum()))
+            return _rec(ids[:m], s1) + _rec(ids[m:], s2)
+        return _rec(list(range(count)), rng.choice(letters, L_sim))
 
-    # 2. Above 1,536 MiB tiled working-set budget (N = 3,100 protein) -> legacy CAT20 (R = 1)!
-    anc_p = rng.choice(aa, 16)
-    recs_p = [(f"p{i:04d}", "".join(np.where(rng.random(16) < 0.08, rng.choice(aa, 16), anc_p))) for i in range(3100)]
-    tr_p = cl.infer_tree(recs_p, alphabet="protein")
-    assert tr_p.stats["tree_scaling_path"] == "landmark_bme_cat20_f32_nni"
-    assert tr_p.stats["n_rate_categories"] == 1
+    sizes = ((dna, 8050, "dna"), (aa, 3100, "protein")) if os.environ.get("CLADON_RUN_SLOW_TESTS") == "1" else ((dna, 1000, "dna"), (aa, 500, "protein"))
+    for letters, count, alphabet in sizes:
+        recs = _sim_tree(letters, count, 48)
+        tr = cl.infer_tree(recs, alphabet=alphabet)
+        assert tr.stats["tree_scaling_path"] == "pathml_g4_spr"
+        assert tr.stats["n_rate_categories"] == 4
 
-    # 3. Wide 64 x 60,000 DNA (P > 30,000 patterns -> > 2.4 GiB under old non-tiled formula, ~280 MiB tiled!)
     rng_w = np.random.default_rng(15178)
     L_w = 60000
     def sim_bin(ids, seq):
@@ -368,8 +368,7 @@ def test_over_budget_dna_uses_legacy_r2_not_g4():
         s1 = seq.copy(); k1 = rng_w.random(L_w) < 0.02; s1[k1] = rng_w.choice(dna, int(k1.sum()))
         s2 = seq.copy(); k2 = rng_w.random(L_w) < 0.02; s2[k2] = rng_w.choice(dna, int(k2.sum()))
         return sim_bin(ids[:m], s1) + sim_bin(ids[m:], s2)
-    recs_w = sim_bin(list(range(64)), rng_w.choice(dna, L_w))
-    tr_w = cl.infer_tree(recs_w, alphabet="dna")
+    tr_w = cl.infer_tree(sim_bin(list(range(64)), rng_w.choice(dna, L_w)), alphabet="dna")
     assert tr_w.stats["tree_scaling_path"] == "pathml_g4_spr"
     assert tr_w.stats["n_rate_categories"] == 4
 

@@ -48,9 +48,9 @@ template<int S> int check_alphabet() {
     cladon::build_reversible_from_R_pi(S, R.data(), pi.data(), eig);
     cladon::pathml::Model<S> mod; mod.init_from_cladon_eigen(eig, 1.0);
     omp_set_num_threads(1);
-    double ll_g1 = cladon::pathml::Pruner<S>(d_gap).eval(T, mod), ll_m1 = cladon::pathml::Pruner<S>(d_mix).eval(T, mod);
+    double ll_g1 = cladon::pathml::log_likelihood(d_gap, T, mod), ll_m1 = cladon::pathml::log_likelihood(d_mix, T, mod);
     omp_set_num_threads(4);
-    double ll_m4 = cladon::pathml::Pruner<S>(d_mix).eval(T, mod);
+    double ll_m4 = cladon::pathml::log_likelihood(d_mix, T, mod);
     return (ll_g1 == ll_m1 && ll_m1 == ll_m4 && std::isfinite(ll_m1)) ? 0 : 4;
 }
 int main() {
