@@ -1,5 +1,6 @@
 #pragma once
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +55,77 @@ static inline float sigmoid_f(float x) {
     }
 }
 
+
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__SSE2__) && !defined(__AVX__) && defined(_OPENMP) && !defined(__FAST_MATH__)
+struct ResidueMatrix {
+    static constexpr int chains=4;
+    int width=0;
+    static int capacity(int D, int M) {
+        if (D<=0||M<=0||D%chains||D>2147483647/16) return 0;
+        if (M%16==0 && __builtin_cpu_supports("avx512f")) return 16;
+        if (M%8==0 && __builtin_cpu_supports("avx2")) return 8;
+        return 0;
+    }
+    static void transpose(std::vector<float>& w,int D,int M,int outputs,std::vector<float>& scratch) {
+        for(int o=0;o<M;o+=outputs) {
+            float* tile=w.data()+size_t(o)*D;
+            for(int k=0;k<D;++k) for(int j=0;j<outputs;++j) scratch[size_t(k)*outputs+j]=tile[size_t(j)*D+k];
+            std::memcpy(tile,scratch.data(),size_t(outputs)*D*sizeof(float));
+        }
+    }
+    template<int R,int outputs>
+    __attribute__((always_inline))
+    static inline void multiply(const float* __restrict x, const float* __restrict f,
+                         const float* __restrict b, float* __restrict y, int L, int D, int M) {
+        for (int o=0;o<M;o+=outputs) {
+            const float* w=f+size_t(o)*D;
+            for (int t=0;t<L;t+=R) {
+                const float* row=x+size_t(t)*D;
+                alignas(64) float z[R][chains][outputs]={};
+                for (int k=0;k<D;k+=chains) {
+                    #pragma GCC unroll 4
+                    for (int h=0;h<chains;++h) {
+                        #pragma GCC unroll 6
+                        for (int r=0;r<R;++r) {
+                            const float u=row[size_t(r)*D+k+h];
+                            #pragma omp simd
+                            for (int j=0;j<outputs;++j) z[r][h][j]+=w[(k+h)*outputs+j]*u;
+                        }
+                    }
+                }
+                #pragma GCC unroll 6
+                for (int r=0;r<R;++r) {
+                    #pragma omp simd
+                    for (int j=0;j<outputs;++j) {
+                        y[size_t(t+r)*M+o+j]=(((b[o+j]+z[r][0][j])+z[r][1][j])+z[r][2][j])+z[r][3][j];
+                    }
+                }
+            }
+        }
+    }
+
+    template<int R,int O>
+    __attribute__((always_inline)) static inline void batch(const float* x,const float* w,const float* b,float* y,int L,int D,int M) {
+        const int full=L-L%R;
+        multiply<R,O>(x,w,b,y,full,D,M);
+        if (full<L) multiply<1,O>(x+size_t(full)*D,w,b,y+size_t(full)*M,L-full,D,M);
+    }
+    __attribute__((target("avx2"),noinline))
+    static void narrow(const float* x,const float* w,const float* b,float* y,int L,int D,int M) {
+        batch<3,8>(x,w,b,y,L,D,M);
+    }
+    __attribute__((target("avx512f,prefer-vector-width=512"),noinline))
+    static void wide(const float* x,const float* w,const float* b,float* y,int L,int D,int M) {
+        batch<6,16>(x,w,b,y,L,D,M);
+    }
+    void apply(const float* x,const float* w,const float* b,float* y,int L,int D,int M) const {
+        if(width==16)wide(x,w,b,y,L,D,M);
+        else narrow(x,w,b,y,L,D,M);
+    }
+};
+#define CLADON_WHEEL_ROWS 1
+#endif
+
 struct HybridBlockWeights {
     int dilation = 1;
     int kernel_size = 7;
@@ -73,6 +145,10 @@ struct HybridBlockWeights {
 };
 
 struct CladonHybridEncoder {
+
+#ifdef CLADON_WHEEL_ROWS
+    ResidueMatrix rows;
+#endif
     int C = 256;
     int n_layers = 8;
     bool loaded = false;
@@ -139,6 +215,28 @@ struct CladonHybridEncoder {
         if (!read_fp16_vec(hp_w, (size_t)20 * C)) { std::fclose(f); return false; }
         if (!read_fp16_vec(hp_b, 20)) { std::fclose(f); return false; }
         std::fclose(f);
+
+#ifdef CLADON_WHEEL_ROWS
+        rows.width=0;
+        if(C>0 && C<=2147483647/32) {
+            const int group=ResidueMatrix::capacity(C,C);
+            if(group && compatible_reduction(C) && compatible_reduction(2*C)){
+                std::vector<float> scratch;
+                try { scratch.resize(size_t(group)*(2*C)); } catch (const std::bad_alloc&) { }
+                if(!scratch.empty()) {
+                    for(auto& layer : blocks) {
+                        ResidueMatrix::transpose(layer.pw1_w,C,2*C,group,scratch);
+                        ResidueMatrix::transpose(layer.pw2_w,2*C,C,group,scratch);
+                        if(layer.use_ssm) {
+                            ResidueMatrix::transpose(layer.ssm_in_w,C,2*C,group,scratch);
+                            ResidueMatrix::transpose(layer.ssm_out_w,C,C,group,scratch);
+                        }
+                    }
+                    rows.width=group;
+                }
+            }
+        }
+#endif
         loaded = true;
         return true;
     }
@@ -154,6 +252,26 @@ struct CladonHybridEncoder {
             y[o] = acc;
         }
     }
+
+
+#ifdef CLADON_WHEEL_ROWS
+    // GCC's OpenMP reduction may collapse to a single chain under instrumentation.
+    // A unit term between a cancelling power-of-two pair isolates a lane; moving
+    // it over the bias distinguishes a preloaded accumulator from a final fold.
+    static bool compatible_reduction(int width) {
+        if (width < 5) return false;
+        const float unit=std::ldexp(1.f,std::numeric_limits<float>::digits+1);
+        std::vector<float> x(width), w(size_t(width)*4,0.f);
+        std::fill(x.begin(),x.end(),1.f);
+        float bias[4]={0.f,0.f,unit,1.f}, output[4];
+        w[0]=unit; w[1]=1.f; w[4]=-unit;
+        w[width]=unit; w[width+1]=1.f; w[width+2]=-unit;
+        w[size_t(2)*width]=-unit; w[size_t(2)*width+1]=1.f;
+        w[size_t(3)*width]=unit; w[size_t(3)*width+4]=-unit;
+        linear_row(x.data(),w.data(),bias,output,width,4);
+        return output[0]==1.f&&output[1]==0.f&&output[2]==1.f&&output[3]==1.f;
+    }
+#endif
 
     static inline void layernorm_row(float* x, const float* w, const float* b, int C) {
         float mean = 0.0f;
@@ -221,6 +339,10 @@ struct CladonHybridEncoder {
             if (blk.use_ssm) {
                 ssm_g.resize((size_t)L * 2 * C);
                 ssm_cat.resize((size_t)L * C);
+#ifdef CLADON_WHEEL_ROWS
+                if (rows.width) rows.apply(h.data(),blk.ssm_in_w.data(),blk.ssm_in_b.data(),ssm_g.data(),L,C,2*C);
+                else
+#endif
                 for (int t = 0; t < L; ++t) {
                     linear_row(h.data() + (size_t)t * C, blk.ssm_in_w.data(), blk.ssm_in_b.data(),
                                ssm_g.data() + (size_t)t * 2 * C, C, 2 * C);
@@ -252,6 +374,12 @@ struct CladonHybridEncoder {
                     }
                 }
                 std::vector<float> tmp_out(C);
+#ifdef CLADON_WHEEL_ROWS
+                if (rows.width) {
+                    rows.apply(ssm_cat.data(),blk.ssm_out_w.data(),blk.ssm_out_b.data(),ssm_g.data(),L,C,C);
+                    for (size_t i=0;i<h.size();++i) h[i]+=ssm_g[i];
+                } else
+#endif
                 for (int t = 0; t < L; ++t) {
                     linear_row(ssm_cat.data() + (size_t)t * C, blk.ssm_out_w.data(), blk.ssm_out_b.data(),
                                tmp_out.data(), C, C);
@@ -260,6 +388,23 @@ struct CladonHybridEncoder {
                 }
             }
 
+#ifdef CLADON_WHEEL_ROWS
+            if (rows.width) {
+                constexpr int batch=24;
+                ffn_buf.resize(size_t(2*C)*std::min(L,batch));
+                for(int t=0;t<L;) {
+                    const int size=std::min(L-t,batch);
+                    float* ht=h.data()+size_t(t)*C;
+                    float* xt=x.data()+size_t(t)*C;
+                    rows.apply(ht,blk.pw1_w.data(),blk.pw1_b.data(),ffn_buf.data(),size,C,2*C);
+                    for(size_t i=0;i<size_t(2*C)*size;++i) ffn_buf[i]=gelu_exact(ffn_buf[i]);
+                    rows.apply(ffn_buf.data(),blk.pw2_w.data(),blk.pw2_b.data(),ht,size,2*C,C);
+                    for(size_t i=0;i<size_t(C)*size;++i) xt[i]+=ht[i];
+                    t+=size;
+                }
+                continue;
+            }
+#endif
             // Pointwise FFN + residual
             std::vector<float> tmp_out(C);
             for (int t = 0; t < L; ++t) {

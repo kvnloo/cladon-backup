@@ -1998,6 +1998,39 @@ const char* cladon_phylo_get_newick(double* out_stats4, int* out_counts7) {
 }
 
 
+// Universal 1-Nat Karlin-Altschul Null-Drift Time:
+// Solves D_KL(pi x pi || P_t) = -sum_{a,b} pi_a pi_b ln(P_t(a->b)/pi_b) = 1.0 nat across all alphabets A >= 2
+// (eliminating the alphabet-specific half-t_near DNA factor and A_dim == 4 branch).
+static double ctmc_unit_nat_null_drift_time(
+    int S, const double* pi, const double* evals, const double* U, const double* Uinv
+) {
+    if (S < 2 || S > 32) return 0.5;
+    auto kl_null = [&](double t) -> double {
+        double ex[32];
+        for (int k = 0; k < S; ++k) ex[k] = std::exp(evals[k] * t);
+        double kl01 = 0.0;
+        for (int a = 0; a < S; ++a) {
+            if (pi[a] <= 0.0) continue;
+            for (int b = 0; b < S; ++b) {
+                if (pi[b] <= 0.0) continue;
+                double pab = 0.0;
+                for (int k = 0; k < S; ++k) pab += U[a * S + k] * ex[k] * Uinv[k * S + b];
+                pab = std::max(pab, 1e-15);
+                kl01 += pi[a] * pi[b] * (-std::log(pab / pi[b]));
+            }
+        }
+        return kl01;
+    };
+    // kl_null(t) decreases monotonically from +inf (t -> 0) to 0 (t -> +inf).
+    double lo = 1e-5, hi = 4.0;
+    while (kl_null(hi) > 1.0 && hi < 64.0) hi *= 2.0;
+    for (int it = 0; it < 44; ++it) {
+        double mid = 0.5 * (lo + hi);
+        if (kl_null(mid) > 1.0) lo = mid; else hi = mid;
+    }
+    return 0.5 * (lo + hi);
+}
+
 int cladon_kernel_plan7_project(
     int N, const int64_t* offsets, const uint8_t* aa_flat,
     const float* q3di_flat, const float* zperp_f32, const uint16_t* zperp_f16, const float* qpssm_flat,
@@ -2019,9 +2052,7 @@ int cladon_kernel_plan7_project(
     m_seq.evals.assign(ev_seq, ev_seq + A_dim);
     m_seq.U.assign(U_seq, U_seq + A_dim * A_dim);
     m_seq.Uinv.assign(Uinv_seq, Uinv_seq + A_dim * A_dim);
-    double t_near = 0.5, t_far = 1.5;
-    ctmc_mi_quadrature_nodes(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq, t_near, t_far);
-    const double t_mid = (A_dim == 4) ? (0.5 * t_near) : t_near;
+    const double t_mid = ctmc_unit_nat_null_drift_time(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq);
     std::vector<float> M_seq_mid, M_3di_mid;
     compute_M_ratio(m_seq, t_mid, M_seq_mid);
     const bool use_3di = (q3di_flat != nullptr && pi_3di != nullptr && w_3di > 0.0f);
@@ -2064,9 +2095,7 @@ int cladon_bka_pack_all_buckets(
     m_seq.evals.assign(ev_seq, ev_seq + A_dim);
     m_seq.U.assign(U_seq, U_seq + A_dim * A_dim);
     m_seq.Uinv.assign(Uinv_seq, Uinv_seq + A_dim * A_dim);
-    double t_near = 0.5, t_far = 1.5;
-    ctmc_mi_quadrature_nodes(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq, t_near, t_far);
-    const double t_mid = (t_mid_in > 0.0f) ? (double)t_mid_in : ((A_dim == 4) ? (0.5 * t_near) : t_near);
+    const double t_mid = (t_mid_in > 0.0f) ? (double)t_mid_in : ctmc_unit_nat_null_drift_time(A_dim, pi_seq, ev_seq, U_seq, Uinv_seq);
     std::vector<float> M_seq_mid, M_3di_mid;
     compute_M_ratio(m_seq, t_mid, M_seq_mid);
     const bool use_3di = (q3di_flat != nullptr && pi_3di != nullptr && w_3di > 0.0f);

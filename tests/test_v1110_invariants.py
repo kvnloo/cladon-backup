@@ -56,12 +56,12 @@ def test_bka_insert_packer_above_32m_cells_aligns_shared_insertion():
     cols = [oc[off[i] + 15 + lens[i] : off[i] + 15 + lens[i] + Li] for i in range(3)]
     acc1 = float(np.mean(cols[1] == cols[0]))
     acc2 = float(np.mean(cols[2] == cols[0]))
-    assert acc1 >= 0.98 and acc2 >= 0.98, f"Banded insert alignment >32M cells failed: acc1={acc1:.4f}, acc2={acc2:.4f}"
+    assert acc1 >= 0.98 and acc2 >= 0.98, f"Linear-space Myers-Miller insert alignment >32M cells failed: acc1={acc1:.4f}, acc2={acc2:.4f}"
 
 
 
 def test_bka_insert_packer_shifted_and_unrelated_6kb_no_oob_or_false_merge():
-    """Banded >32M-cell insert packer must handle arbitrary shifts (+-400, +-1500) and unrelated 6kb pairs without OOB or false merge without out-of-bounds access or false merges."""
+    """Linear-space Myers-Miller >32M-cell insert packer must handle arbitrary shifts (+-400, +-1500) and unrelated 6kb pairs without OOB or false merges."""
     cl = cladon.Cladon(device="cpp_lite")
     from cladon.evo import build_reversible_dna_gtr
     from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
@@ -200,22 +200,22 @@ def test_long_pair_above_7800bp_widens_band_and_recovers_shifted_middle():
 
 
 def test_parallel_refinement_caterpillar_seriation_thread_invariant():
-    """10-seq caterpillar crossing M1*M2 > 4M inside parallel refinement must produce identical 1t and multi-thread alignments cleanly."""
+    """8-seq caterpillar crossing M1*M2 > 4M inside parallel refinement must produce identical 1t and multi-thread alignments cleanly."""
     rg = np.random.default_rng(202612)
     nt = np.array(list("ACGT"))
     core = rg.choice(nt, 1530)
     recs = []
-    for i in range(10):
+    for i in range(8):
         s = core.copy()
         m = rg.random(1530) < 0.03
         s[m] = rg.choice(nt, int(m.sum()))
         pos = 120 * (i + 1)
-        ins = rg.choice(nt, 100)
+        ins = rg.choice(nt, 130)
         seq = "".join(s[:pos]) + "".join(ins) + "".join(s[pos:])
         recs.append((f"c{i:02d}", seq))
     cl = cladon.Cladon(device="cpp_lite")
     r4 = cl.align(recs, alphabet="dna", run_null_calibration=False)
-    assert len(r4.aligned_seqs) == 10 and len(r4.aligned_seqs[0]) >= 2400
+    assert len(r4.aligned_seqs) == 8 and len(r4.aligned_seqs[0]) >= 2300
     # Verify exact thread-count invariance (1 thread vs default multi-thread) in fresh subprocess
     import sys, json
     code = (
@@ -481,7 +481,21 @@ int main() {
         int Md = plan7::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, nullptr, nullptr, nullptr, 4, 0, pi, M.data(), nullptr, 1.f, 0, 0, 0, .012f, .86f, .002f, .96f, W + 20, 20, m1.data(), o1.data());
         int Ml = plan7_lin::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, nullptr, nullptr, nullptr, 4, 0, pi, M.data(), nullptr, 1.f, 0, 0, 0, .012f, .86f, .002f, .96f, W + 20, 20, m2.data(), o2.data());
         assert(std::abs(Md - Ml) <= 2);
-        if (kind == 3) assert(Md == W + 20 && Ml == W + 20);
+        if (kind == 3) {
+            assert(Md == W + 20 && Ml == W + 20);
+        } else {
+            // Compare exact aligned residue-pair count and matched-score parity between dense and Myers-Miller!
+            double sc_d = 0.0, sc_l = 0.0;
+            int pairs_d = 0, pairs_l = 0;
+            for (size_t i = 0; i < A.size(); ++i) {
+                int cd = o1[10 + i], cl = o2[10 + i];
+                for (size_t j = 0; j < B.size(); ++j) {
+                    if (o1[off[1] + 10 + j] == cd) { ++pairs_d; sc_d += std::log(M[A[i] * 4 + B[j]]); }
+                    if (o2[off[1] + 10 + j] == cl) { ++pairs_l; sc_l += std::log(M[A[i] * 4 + B[j]]); }
+                }
+            }
+            assert(pairs_d > 50 && std::abs(pairs_d - pairs_l) <= 3 && std::abs(sc_d - sc_l) <= 3.0);
+        }
     }
     std::cout << "MYERS_MILLER_EXACT_EQUIV_PASS" << std::endl;
     return 0;

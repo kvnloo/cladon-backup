@@ -677,7 +677,6 @@ class Cladon:
     """
     _W_SEQ = 1.0
     _W_3DI = 1.0
-    _W_EMB = 2.0
     _W_PSSM = 1.0
     _RHO_3DI = 1.0
     _CONSISTENCY_ROUNDS = 2
@@ -1061,7 +1060,7 @@ class Cladon:
                     _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
                     D_emb,
                     self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
                     self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
                     None, 0,
                 )
@@ -1100,7 +1099,7 @@ class Cladon:
                     _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
                     D_emb,
                     self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
                     K_c, _p_i32(core_ids), M_B, _p_i32(core_pos), _p_f32(core_gamma),
                     em_d1_b, em_e1_b, em_d2_b, em_e2_b,
                     match_occ_min,
@@ -1124,7 +1123,7 @@ class Cladon:
                         _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
                         D_emb,
                         self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                        self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                        1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
                         em_d1_b, em_e1_b, em_d2_b, em_e2_b,
                         float(t_mid_c.value), M, M_m, _p_i32(match_cols), _p_i32(out_col),
                     ))
@@ -1167,7 +1166,7 @@ class Cladon:
                     _p_f64(pi_3di), _p_f64(ev_3di), _p_f64(U_3di), _p_f64(Uinv_3di),
                     D_emb,
                     self._RHO_3DI, self._W_SEQ, self._W_3DI if is_prot else 0.0,
-                    self._W_EMB if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
+                    1.0 if is_prot else 0.0, self._W_PSSM if is_prot else 0.0,
                     self._CONSISTENCY_ROUNDS, self._REFINE_ROUNDS, 1,
                     _p_i32(hub_ids) if len(hub_ids) > 0 else None, len(hub_ids),
                 )

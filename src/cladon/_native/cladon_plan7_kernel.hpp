@@ -132,7 +132,10 @@ static HMMProf build_clade_profile(
         if (use_pssm) {
             double inv_p = (w_p > 1e-12) ? (1.0 / w_p) : 0.0;
             float* pp = H.P_ps.data() + (size_t)m * 20;
-            for (int s = 0; s < 20; ++s) pp[s] = (float)((w_p > 1e-12) ? (p_ps[s] * inv_p) : (double)pi_seq[s]);
+            for (int s = 0; s < 20; ++s) {
+                double ps_v = (w_p > 1e-12) ? (p_ps[s] * inv_p) : (double)pi_seq[s];
+                pp[s] = (float)(ps_v / std::max((double)pi_seq[s], 1e-6));
+            }
         }
         if (use_emb) {
             double n2 = 0.0;
@@ -342,34 +345,12 @@ static int kernel_plan7_project_impl(
                     }
                     E.resize(cells);
                     msa_gemm_nt(H.Z_emb.data(), zu.data(), E.data(), M_m, Lu, D);
-                    rmu.resize(M_m); rinv.resize(M_m); cmu.resize(Lu); cinv.resize(Lu);
-                    csum.assign(Lu, 0.0); csq.assign(Lu, 0.0);
-                    for (int m = 0; m < M_m; ++m) {
-                        const float* er = E.data() + (size_t)m * Lu;
-                        double rs = 0.0, rq = 0.0;
-                        for (int r = 0; r < Lu; ++r) {
-                            double v = er[r];
-                            rs += v; rq += v * v;
-                            csum[r] += v; csq[r] += v * v;
-                        }
-                        double mu = rs / Lu;
-                        rmu[m] = (float)mu;
-                        rinv[m] = (float)(1.0 / std::sqrt(std::max(1e-6, rq / Lu - mu * mu)));
-                    }
-                    for (int r = 0; r < Lu; ++r) {
-                        double mu = csum[r] / M_m;
-                        cmu[r] = (float)mu;
-                        cinv[r] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[r] / M_m - mu * mu)));
-                    }
-                    for (int m = 0; m < M_m; ++m) {
-                        const float* er = E.data() + (size_t)m * Lu;
-                        float* sr = S.data() + (size_t)m * Lu;
-                        float rm = rmu[m], ri = rinv[m];
-                        for (int r = 0; r < Lu; ++r) {
-                            sr[r] = w_emb * (0.5f * ((er[r] - rm) * ri + (er[r] - cmu[r]) * cinv[r]) - 0.5f);
-                        }
-                    }
+                    (void)rmu; (void)rinv; (void)cmu; (void)cinv; (void)csum; (void)csq;
+                    const float we_p = w_emb * sym_jacobi_sinkhorn1_eba(E.data(), M_m, Lu);
+                    #pragma omp simd
+                    for (size_t k = 0; k < cells; ++k) S[k] = we_p * (E[k] - 0.5f);
                 }
+                (void)inv_pi;
                 for (int m = 0; m < M_m; ++m) {
                     float* srow = S.data() + (size_t)m * Lu;
                     const float* saa = H.S_aa.data() + (size_t)m * A;
@@ -377,24 +358,18 @@ static int kernel_plan7_project_impl(
                         uint8_t a = aa[su + r];
                         if (a < A) srow[r] += saa[a];
                     }
-                    if (use_3di) {
-                        const float* m3p = H.M3.data() + (size_t)m * 20;
-                        for (int r = 0; r < Lu; ++r) {
-                            const float* q = q3 + (size_t)(su + r) * 20;
-                            float dot = 0.0f;
-                            for (int s = 0; s < 20; ++s) dot += m3p[s] * q[s];
-                            srow[r] += w_3di * std::log(std::max(dot, 1e-6f));
-                        }
-                    }
-                    if (use_pssm) {
-                        const float* pp = H.P_ps.data() + (size_t)m * 20;
-                        for (int r = 0; r < Lu; ++r) {
-                            const float* q = qp + (size_t)(su + r) * 20;
-                            float dot = 0.0f;
-                            for (int s = 0; s < 20; ++s) dot += pp[s] * q[s] * inv_pi[s];
-                            srow[r] += w_pssm * std::log(std::max(dot, 1e-6f));
-                        }
-                    }
+                }
+                if (use_3di) {
+                    E.resize(cells);
+                    msa_gemm_nt(H.M3.data(), q3 + (size_t)su * 20, E.data(), M_m, Lu, 20);
+                    #pragma omp simd
+                    for (size_t k = 0; k < cells; ++k) S[k] += w_3di * std::log(std::max(E[k], 1e-6f));
+                }
+                if (use_pssm) {
+                    E.resize(cells);
+                    msa_gemm_nt(H.P_ps.data(), qp + (size_t)su * 20, E.data(), M_m, Lu, 20);
+                    #pragma omp simd
+                    for (size_t k = 0; k < cells; ++k) S[k] += w_pssm * std::log(std::max(E[k], 1e-6f));
                 }
                 {
                     const int sm = std::max(1, M_m / 48), sr = std::max(1, Lu / 48);
@@ -657,37 +632,11 @@ static void score_profiles(
         std::vector<float> E((size_t)M1 * M2);
         msa_gemm_nt(PA.emb.data(), PB.emb.data(), E.data(), M1, M2, D);
         std::vector<double> wa(M1), wb(M2);
-        double swa = 0.0, swb = 0.0;
-        for (int i = 0; i < M1; ++i) { wa[i] = std::max(1e-4, (double)PA.occ[i]); swa += wa[i]; }
-        for (int j = 0; j < M2; ++j) { wb[j] = std::max(1e-4, (double)PB.occ[j]); swb += wb[j]; }
-        std::vector<float> rmu(M1), rinv(M1), cmu(M2), cinv(M2);
-        std::vector<double> csum(M2, 0.0), csum2(M2, 0.0);
-        for (int i = 0; i < M1; ++i) {
-            const float* er = E.data() + (size_t)i * M2;
-            double rs = 0.0, rs2 = 0.0, wi = wa[i];
-            for (int j = 0; j < M2; ++j) {
-                double v = er[j], wj = wb[j];
-                rs += wj * v; rs2 += wj * v * v;
-                csum[j] += wi * v; csum2[j] += wi * v * v;
-            }
-            double m = rs / swb;
-            rmu[i] = (float)m;
-            rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, rs2 / swb - m * m)));
-        }
-        for (int j = 0; j < M2; ++j) {
-            double m = csum[j] / swa;
-            cmu[j] = (float)m;
-            cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csum2[j] / swa - m * m)));
-        }
-        for (int i = 0; i < M1; ++i) {
-            const float* er = E.data() + (size_t)i * M2;
-            float* sr = S_out.data() + (size_t)i * M2;
-            const float m1 = rmu[i], iv1 = rinv[i];
-            for (int j = 0; j < M2; ++j) {
-                float c = er[j];
-                sr[j] = w_emb * (0.5f * ((c - m1) * iv1 + (c - cmu[j]) * cinv[j]) - 0.5f);
-            }
-        }
+        for (int i = 0; i < M1; ++i) wa[i] = std::max(1e-4, (double)PA.occ[i]);
+        for (int j = 0; j < M2; ++j) wb[j] = std::max(1e-4, (double)PB.occ[j]);
+        const float we_s = w_emb * sym_jacobi_sinkhorn1_eba(E.data(), M1, M2, wa.data(), wb.data());
+        #pragma omp simd
+        for (size_t k = 0; k < (size_t)M1 * M2; ++k) S_out[k] = we_s * (E[k] - 0.5f);
     }
 
     if (w_seq > 0.0f && M_seq) {
@@ -816,44 +765,59 @@ static AlignMap align_gotoh_free(
         cX1[0] = 0.0f; cX2[0] = 0.0f;
         const float* srow = S.data() + (size_t)(i - 1) * n;
         const size_t roff = (size_t)(i - 1) * n;
-        for (int j = 1; j <= n; ++j) {
-            const float wbj = wb[j - 1], gib = giB[j - 1];
-            const float wm = wai * wbj;
-            const float match_igap = (gia * wbj + wai * gib) * ge1;
-            const size_t idx = roff + (j - 1);
+        {
+            const float* __restrict pm  = pM.data();
+            const float* __restrict px1 = pX1.data();
+            const float* __restrict px2 = pX2.data();
+            const float* __restrict py1 = pY1.data();
+            const float* __restrict py2 = pY2.data();
+            const float* __restrict wbp = wb.data();
+            const float* __restrict gbp = gb.data();
+            const float* __restrict gibp = giB.data();
+            float* __restrict cm  = cM.data();
+            float* __restrict cx1 = cX1.data();
+            float* __restrict cx2 = cX2.data();
+            uint8_t* __restrict trow = tb.data() + roff;
+            #pragma omp simd
+            for (int j = 1; j <= n; ++j) {
+                const float wbj = wbp[j - 1], gib = gibp[j - 1];
+                const float wm = wai * wbj;
+                const float match_igap = (gia * wbj + wai * gib) * ge1;
 
-            float v0 = pM[j - 1] + wm * lmm; uint8_t st = 0;
-            float v1 = pX1[j - 1] + wm * gc1; if (v1 > v0) { v0 = v1; st = 1; }
-            float v2 = pX2[j - 1] + wm * gc2; if (v2 > v0) { v0 = v2; st = 2; }
-            float v3 = pY1[j - 1] + wm * gc1; if (v3 > v0) { v0 = v3; st = 3; }
-            float v4 = pY2[j - 1] + wm * gc2; if (v4 > v0) { v0 = v4; st = 4; }
-            cM[j] = v0 + wm * srow[j - 1] + match_igap;
+                float v0 = pm[j - 1] + wm * lmm; uint8_t st = 0;
+                float v1 = px1[j - 1] + wm * gc1; if (v1 > v0) { v0 = v1; st = 1; }
+                float v2 = px2[j - 1] + wm * gc2; if (v2 > v0) { v0 = v2; st = 2; }
+                float v3 = py1[j - 1] + wm * gc1; if (v3 > v0) { v0 = v3; st = 3; }
+                float v4 = py2[j - 1] + wm * gc2; if (v4 > v0) { v0 = v4; st = 4; }
+                cm[j] = v0 + wm * srow[j - 1] + match_igap;
 
-            float x_o1, x_e1, x_o2, x_e2;
-            if (j == n) {
-                x_o1 = x_e1 = x_o2 = x_e2 = 0.0f;
-            } else {
-                const float gbe = gb[j];
-                x_o1 = wai * gbe * go1; x_e1 = wai * gbe * ge1;
-                x_o2 = wai * gbe * go2; x_e2 = wai * gbe * ge2;
+                const float gbe = (j == n) ? 0.0f : gbp[j];
+                const float x_o1 = wai * gbe * go1, x_e1 = wai * gbe * ge1;
+                const float x_o2 = wai * gbe * go2, x_e2 = wai * gbe * ge2;
+                const float xm1 = pm[j] + x_o1, xx1 = px1[j] + x_e1;
+                if (xm1 >= xx1) cx1[j] = xm1; else { cx1[j] = xx1; st |= 8u; }
+                const float xm2 = pm[j] + x_o2, xx2 = px2[j] + x_e2;
+                if (xm2 >= xx2) cx2[j] = xm2; else { cx2[j] = xx2; st |= 16u; }
+                trow[j - 1] = st;
             }
-            float xm1 = pM[j] + x_o1, xx1 = pX1[j] + x_e1;
-            if (xm1 >= xx1) cX1[j] = xm1; else { cX1[j] = xx1; st |= 8u; }
-            float xm2 = pM[j] + x_o2, xx2 = pX2[j] + x_e2;
-            if (xm2 >= xx2) cX2[j] = xm2; else { cX2[j] = xx2; st |= 16u; }
-
-            float y_o1, y_e1, y_o2, y_e2;
-            if (at_i_end) {
-                y_o1 = y_e1 = y_o2 = y_e2 = 0.0f;
-            } else {
-                y_o1 = wbj * gae * go1; y_e1 = wbj * gae * ge1;
-                y_o2 = wbj * gae * go2; y_e2 = wbj * gae * ge2;
+            float* __restrict cy1 = cY1.data();
+            float* __restrict cy2 = cY2.data();
+            const float gae_eff = at_i_end ? 0.0f : gae;
+            float prev_y1 = NI, prev_y2 = NI;
+            for (int j = 1; j <= n; ++j) {
+                const float wbj = wbp[j - 1];
+                const float y_o1 = wbj * gae_eff * go1, y_e1 = wbj * gae_eff * ge1;
+                const float y_o2 = wbj * gae_eff * go2, y_e2 = wbj * gae_eff * ge2;
+                const float cm_prev = cm[j - 1];
+                uint8_t c_or = 0;
+                const float ym1 = cm_prev + y_o1, yy1 = prev_y1 + y_e1;
+                if (ym1 >= yy1) prev_y1 = ym1; else { prev_y1 = yy1; c_or |= 32u; }
+                const float ym2 = cm_prev + y_o2, yy2 = prev_y2 + y_e2;
+                if (ym2 >= yy2) prev_y2 = ym2; else { prev_y2 = yy2; c_or |= 64u; }
+                cy1[j] = prev_y1;
+                cy2[j] = prev_y2;
+                trow[j - 1] |= c_or;
             }
-            float ym1 = cM[j - 1] + y_o1, yy1 = cY1[j - 1] + y_e1;
-            if (ym1 >= yy1) cY1[j] = ym1; else { cY1[j] = yy1; st |= 32u; }
-            float ym2 = cM[j - 1] + y_o2, yy2 = cY2[j - 1] + y_e2;
-            if (ym2 >= yy2) cY2[j] = ym2; else { cY2[j] = yy2; st |= 64u; }
-            tb[idx] = st;
         }
         std::swap(pM, cM); std::swap(pX1, cX1); std::swap(pX2, cX2); std::swap(pY1, cY1); std::swap(pY2, cY2);
     }
@@ -1018,7 +982,7 @@ static int bka_bucket_align_impl(
 
     // Karlin-Altschul homology test at family-wise level alpha = 0.05 with Gartner-Ellis
     // block-cumulant root scaling (lambda_w <= 1): commits merge iff lambda * H_raw >= ln(20 * m * n * C(N,2)).
-    // Pairs with m * n > 32,000,000 use bounded-memory adaptive banded alignment instead of bailing out.
+    // Pairs with m * n > 32,000,000 use exact Myers-Miller linear-space global alignment (O(min(m, n)) RAM).
     // Shared Karlin-Altschul homology acceptance test (FWER alpha = 0.05 with Gartner-Ellis
     // block-cumulant scaling lambda_w <= 1). Used identically by both dense (<= 32M cells) and
     // exact Myers-Miller linear-space (> 32M cells) paths.
@@ -1164,18 +1128,24 @@ static int bka_bucket_align_impl(
             }
         }
 
-        // Exact full-matrix weighted EBA stats in O(min(m, n)) RAM using 64-row GEMM tiles (identical to score_profiles!)
+        // Exact full-matrix weighted Jacobi-Sinkhorn EBA + 3-mer Shannon EVT in O(min(m, n)) RAM using 64-row GEMM tiles (identical to score_profiles!)
         const bool use_emb = (w_emb > 0.0f && D > 0 && !PA.emb.empty() && !PB.emb.empty());
         const int HTILE = 64;
-        std::vector<float> rmu, rinv, cmu, cinv;
-        std::vector<float> t_tile((size_t)HTILE * n);
+        std::vector<float> rmu, rinv, cmu, cinv, s_alpha, s_beta, rmu2, rinv2, cmu2, cinv2;
+        float we_mm = w_emb;
+        std::vector<float> t_tile((size_t)(HTILE + 2) * n);
         if (use_emb) {
             rmu.assign(m, 0.0f); rinv.assign(m, 1.0f);
             cmu.assign(n, 0.0f); cinv.assign(n, 1.0f);
+            s_alpha.assign(m, 0.0f); s_beta.assign(n, 0.0f);
+            rmu2.assign(m, 0.0f); rinv2.assign(m, 1.0f);
+            cmu2.assign(n, 0.0f); cinv2.assign(n, 1.0f);
             std::vector<double> wa_e(m), wb_e(n);
             double swa = 0.0, swb = 0.0;
             for (int i = 0; i < m; ++i) { wa_e[i] = std::max(1e-4, (double)PA.occ[i]); swa += wa_e[i]; }
             for (int j = 0; j < n; ++j) { wb_e[j] = std::max(1e-4, (double)PB.occ[j]); swb += wb_e[j]; }
+
+            // Pass 1: pre-Sinkhorn occupancy-weighted row/col mean & std
             std::vector<double> csum(n, 0.0), csum2(n, 0.0);
             for (int i0 = 0; i0 < m; i0 += HTILE) {
                 const int rows = std::min(HTILE, m - i0);
@@ -1199,6 +1169,128 @@ static int bka_bucket_align_impl(
                 cmu[j] = (float)mu;
                 cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csum2[j] / swa - mu * mu)));
             }
+
+            // Pass 2: exact 1-step Jacobi Asymmetric-Capacity Log-Sinkhorn dual potentials (s_alpha, s_beta)
+            const int M_max = std::max({1, m, n});
+            const float log_mmax = std::log((float)M_max);
+            const int row_slack = std::max(0, m - n), col_slack = std::max(0, n - m);
+            const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
+            const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
+            std::vector<float> cmax_v(n, (col_slack > 0) ? log_cslack : -1e30f);
+            for (int i0 = 0; i0 < m; i0 += HTILE) {
+                const int rows = std::min(HTILE, m - i0);
+                msa_gemm_nt(PA.emb.data() + (size_t)i0 * D, PB.emb.data(), t_tile.data(), rows, n, D);
+                for (int r = 0; r < rows; ++r) {
+                    const int i = i0 + r;
+                    float* er = t_tile.data() + (size_t)r * n;
+                    const float rm = rmu[i], ri = rinv[i];
+                    float rmx = (row_slack > 0) ? log_rslack : -1e30f;
+                    for (int j = 0; j < n; ++j) {
+                        float zv = 0.5f * ((er[j] - rm) * ri + (er[j] - cmu[j]) * cinv[j]);
+                        er[j] = zv;
+                        if (zv > rmx) rmx = zv;
+                        if (zv > cmax_v[j]) cmax_v[j] = zv;
+                    }
+                    double racc = (row_slack > 0) ? (double)std::exp(log_rslack - rmx) : 0.0;
+                    for (int j = 0; j < n; ++j) racc += (double)std::exp(er[j] - rmx);
+                    s_alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
+                }
+            }
+            std::vector<double> col_acc(n, 0.0);
+            if (col_slack > 0) for (int j = 0; j < n; ++j) col_acc[j] = (double)std::exp(log_cslack - cmax_v[j]);
+            std::fill(csum.begin(), csum.end(), 0.0);
+            std::fill(csum2.begin(), csum2.end(), 0.0);
+            for (int i0 = 0; i0 < m; i0 += HTILE) {
+                const int rows = std::min(HTILE, m - i0);
+                msa_gemm_nt(PA.emb.data() + (size_t)i0 * D, PB.emb.data(), t_tile.data(), rows, n, D);
+                for (int r = 0; r < rows; ++r) {
+                    const int i = i0 + r;
+                    const float* er = t_tile.data() + (size_t)r * n;
+                    const float rm = rmu[i], ri = rinv[i];
+                    for (int j = 0; j < n; ++j) {
+                        float zv = 0.5f * ((er[j] - rm) * ri + (er[j] - cmu[j]) * cinv[j]);
+                        col_acc[j] += (double)std::exp(zv - cmax_v[j]);
+                    }
+                }
+            }
+            for (int j = 0; j < n; ++j) s_beta[j] = 0.5f * (cmax_v[j] + (float)std::log(std::max(col_acc[j], 1e-30)) - log_mmax);
+
+            // Pass 3: post-Sinkhorn occupancy-weighted row/col mean & std
+            for (int i0 = 0; i0 < m; i0 += HTILE) {
+                const int rows = std::min(HTILE, m - i0);
+                msa_gemm_nt(PA.emb.data() + (size_t)i0 * D, PB.emb.data(), t_tile.data(), rows, n, D);
+                for (int r = 0; r < rows; ++r) {
+                    const int i = i0 + r;
+                    const float* er = t_tile.data() + (size_t)r * n;
+                    const float rm = rmu[i], ri = rinv[i], ai = s_alpha[i];
+                    double rs = 0.0, rs2 = 0.0, wi = wa_e[i];
+                    for (int j = 0; j < n; ++j) {
+                        float u = 0.5f * ((er[j] - rm) * ri + (er[j] - cmu[j]) * cinv[j]) - (ai + s_beta[j]);
+                        double wj = wb_e[j];
+                        rs += wj * (double)u; rs2 += wj * (double)u * u;
+                        csum[j] += wi * (double)u; csum2[j] += wi * (double)u * u;
+                    }
+                    double mu = rs / swb;
+                    rmu2[i] = (float)mu;
+                    rinv2[i] = (float)(1.0 / std::sqrt(std::max(1e-6, rs2 / swb - mu * mu)));
+                }
+            }
+            for (int j = 0; j < n; ++j) {
+                double mu = csum[j] / swa;
+                cmu2[j] = (float)mu;
+                cinv2[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csum2[j] / swa - mu * mu)));
+            }
+
+            // Pass 4: exact 3-mer diagonal Shannon EVT weight using (HTILE + 2)-row overlapping tiles
+            if (m >= 2 && n >= 2) {
+                const bool use_d3 = (m >= 3 && n >= 3);
+                const int d1 = use_d3 ? (m - 2) : m, d2 = use_d3 ? (n - 2) : n;
+                const double inv_d1 = 1.0 / (double)std::max(1, d1), inv_d2 = 1.0 / (double)std::max(1, d2);
+                const float tau_r = std::sqrt(2.0f * std::log((float)std::max(2, d2)));
+                const float tau_c = std::sqrt(2.0f * std::log((float)std::max(2, d1)));
+                const float inv_rt3 = 0.5773502691896258f;
+                std::vector<float> cmx_d3(d2, -1e30f);
+                double sum_er = 0.0;
+                for (int i0 = 0; i0 < d1; i0 += HTILE) {
+                    const int rows_d1 = std::min(HTILE, d1 - i0);
+                    const int gemm_rows = use_d3 ? (rows_d1 + 2) : rows_d1;
+                    msa_gemm_nt(PA.emb.data() + (size_t)i0 * D, PB.emb.data(), t_tile.data(), gemm_rows, n, D);
+                    for (int r = 0; r < gemm_rows; ++r) {
+                        const int i = i0 + r;
+                        float* er = t_tile.data() + (size_t)r * n;
+                        const float rm = rmu[i], ri = rinv[i], ai = s_alpha[i], rm2 = rmu2[i], ri2 = rinv2[i];
+                        for (int j = 0; j < n; ++j) {
+                            float u = 0.5f * ((er[j] - rm) * ri + (er[j] - cmu[j]) * cinv[j]) - (ai + s_beta[j]);
+                            er[j] = 0.5f * ((u - rm2) * ri2 + (u - cmu2[j]) * cinv2[j]);
+                        }
+                    }
+                    for (int r = 0; r < rows_d1; ++r) {
+                        float rmx = -1e30f;
+                        if (use_d3) {
+                            const float* r0 = t_tile.data() + (size_t)r * n;
+                            const float* r1 = t_tile.data() + (size_t)(r + 1) * n;
+                            const float* r2 = t_tile.data() + (size_t)(r + 2) * n;
+                            for (int j = 0; j < d2; ++j) {
+                                float v = (r0[j] + r1[j + 1] + r2[j + 2]) * inv_rt3;
+                                if (v > rmx) rmx = v;
+                                if (v > cmx_d3[j]) cmx_d3[j] = v;
+                            }
+                        } else {
+                            const float* r0 = t_tile.data() + (size_t)r * n;
+                            for (int j = 0; j < d2; ++j) {
+                                float v = r0[j];
+                                if (v > rmx) rmx = v;
+                                if (v > cmx_d3[j]) cmx_d3[j] = v;
+                            }
+                        }
+                        if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
+                    }
+                }
+                double sum_ec = 0.0;
+                for (int j = 0; j < d2; ++j) if (cmx_d3[j] > tau_c) sum_ec += (double)(cmx_d3[j] - tau_c);
+                we_mm = w_emb * (float)std::log1p(sum_er * inv_d1 + sum_ec * inv_d2);
+            }
+            t_tile.resize((size_t)HTILE * n);
         }
 
         auto eval_raw = [&](int i, int j) -> float {
@@ -1206,8 +1298,12 @@ static int bka_bucket_align_impl(
             if (use_emb) {
                 const float* ea = PA.emb.data() + (size_t)i * D;
                 const float* eb = PB.emb.data() + (size_t)j * D;
-                float c = 0.0f; for (int d = 0; d < D; ++d) c += ea[d] * eb[d];
-                v += w_emb * (0.5f * ((c - rmu[i]) * rinv[i] + (c - cmu[j]) * cinv[j]) - 0.5f);
+                float c = 0.0f;
+                #pragma omp simd reduction(+:c)
+                for (int d = 0; d < D; ++d) c += ea[d] * eb[d];
+                float u = 0.5f * ((c - rmu[i]) * rinv[i] + (c - cmu[j]) * cinv[j]) - (s_alpha[i] + s_beta[j]);
+                float z2 = 0.5f * ((u - rmu2[i]) * rinv2[i] + (u - cmu2[j]) * cinv2[j]);
+                v += we_mm * (z2 - 0.5f);
             }
             if (!U_seq.empty()) {
                 const float* ua = U_seq.data() + (size_t)i * A;
@@ -1286,11 +1382,18 @@ static int bka_bucket_align_impl(
             if (use_emb) {
                 msa_gemm_nt(PA.emb.data() + (size_t)i0 * D, PB.emb.data() + (size_t)j0 * D, tmp.data(), rows, cols, D);
                 for (int r = 0; r < rows; ++r) {
-                    const float m1 = rmu[i0 + r], iv1 = rinv[i0 + r];
+                    const int i_abs = i0 + r;
+                    const float m1 = rmu[i_abs], iv1 = rinv[i_abs], ai = s_alpha[i_abs];
+                    const float m2 = rmu2[i_abs], iv2 = rinv2[i_abs];
                     const float* er = tmp.data() + (size_t)r * cols;
                     float* sr = s_out.data() + (size_t)r * cols;
                     #pragma omp simd
-                    for (int c = 0; c < cols; ++c) sr[c] += w_emb * (0.5f * ((er[c] - m1) * iv1 + (er[c] - cmu[j0 + c]) * cinv[j0 + c]) - 0.5f);
+                    for (int c = 0; c < cols; ++c) {
+                        const int j_abs = j0 + c;
+                        const float u = 0.5f * ((er[c] - m1) * iv1 + (er[c] - cmu[j_abs]) * cinv[j_abs]) - (ai + s_beta[j_abs]);
+                        const float z2 = 0.5f * ((u - m2) * iv2 + (u - cmu2[j_abs]) * cinv2[j_abs]);
+                        sr[c] += we_mm * (z2 - 0.5f);
+                    }
                 }
             }
             if (!U_seq.empty()) {
@@ -1635,17 +1738,20 @@ static int bka_bucket_align_impl(
             return mate_to_map(mate, m, n);
         };
 
-        AlignMap local_am;
-        bool ok = run_ka_acceptance(m, n, H_raw, d_hsp, eval_s, align_gotoh_free_linear, local_am);
-        if (!ok) return false;
-        if (swapped) {
-            am_out.M = local_am.M;
-            am_out.a2o = std::move(local_am.b2o);
-            am_out.b2o = std::move(local_am.a2o);
-        } else {
-            am_out = std::move(local_am);
+        // Run Step 2 acceptance in original (PA_in, PB_in) orientation for exact dense parity while keeping O(min(m, n)) RAM!
+        if (!swapped) {
+            return run_ka_acceptance(m, n, H_raw, d_hsp, eval_s, align_gotoh_free_linear, am_out);
         }
-        return true;
+        auto eval_s_orig = [&](int i, int j) -> float { return eval_s(j, i); };
+        auto align_orig = [&]() -> AlignMap {
+            AlignMap lam = align_gotoh_free_linear();
+            AlignMap out;
+            out.M = lam.M;
+            out.a2o = std::move(lam.b2o);
+            out.b2o = std::move(lam.a2o);
+            return out;
+        };
+        return run_ka_acceptance(n, m, H_raw, -d_hsp, eval_s_orig, align_orig, am_out);
     };
 
     auto try_bka_merge = [&](const Profile& PA, const Profile& PB, AlignMap& am_out) -> bool {

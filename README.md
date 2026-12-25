@@ -6,13 +6,13 @@ https://github.com/user-attachments/assets/4937bf23-dbb5-40a0-aa81-c444e52279b3
 
 **Structure-aware multiple sequence alignment and maximum-likelihood phylogenetic tree inference with no dataset-specific tuning.**
 
-*Current release: v1.11.0 (empirical-Bayes subfamily-kernel Plan-7 MSA lifting 177 large-N protein families +6.02 pp over FAMSA2 with narrower alignments, exact linear-space long-insert packing, unified Gamma-4 ML trees, and `0.65 * median_len` cutoff retired; zero tuning knobs).*
+*Current release: v1.12.0 (1-step symmetric Jacobi Log-Sinkhorn EBA with local 3-mer Shannon EVT channel weighting, 3 retired constants / 14 tracked open constants, 3.0–3.9x bit-exact pure-CPU `cpp_lite` encoder speedup, and zero-RAM CPU phylogeny acceleration; zero tuning knobs).*
 
 CLADON aligns protein, DNA, RNA and coding sequences and infers maximum-likelihood trees in one C++20/OpenMP engine, with optional PyTorch CUDA acceleration.
 
 For proteins it combines amino-acid substitutions (LG), predicted 3Di structural states, evolutionary profiles and protein-language-model embeddings from a bundled 33.5M-parameter encoder (`CladonESM35`). A Pair-HMM, consistency diffusion, Plan-7 Match-State projection (for N > 256), and tree-guided refinement turn these signals into one alignment.
 
-- **Twilight-zone & large-N MSA:** 0.8018 SP / 0.5804 TC on BAliBASE 3 RV11, 0.8588 / 0.7480 on HOMSTRAD, 0.9000 / 0.6524 on Balifam 100, 0.8299 / 0.6545 across 177 N~1k protein families (+6.02 pp over FAMSA2), 0.7765 on ehf5000, 0.7283 on ehf10000, and 0.8350 / 0.2538 on 69 large-N Rfam ncRNAs.
+- **Twilight-zone & large-N MSA:** 0.8017 SP / 0.5846 TC on BAliBASE 3 RV11 (`CladonESM35`), 0.9113 / 0.6685 on full BAliBASE 3 (`CladonESM35`), 0.8591 / 0.7488 on HOMSTRAD (`CladonESM35`), 0.9003 / 0.6500 on Balifam 100 (`CladonESM35`), 0.4082 / 0.2832 on Mattbench twilight (`CladonESM35`), 0.8769 / 0.5751 on full BAliBASE 3 with the `cpp_lite` fallback encoder (+2.17 / +4.35 pp over v1.11.0), 0.8988 / 0.6636 on Balifam 1000, 0.7894 / 0.6579 on ehf5000 (+5.29 pp over FAMSA2), 0.7434 / 0.5975 on ehf10000 (+8.37 pp over FAMSA2), and 0.8349 / 0.2511 on 69 large-N Rfam ncRNAs.
 - **Unified Gamma-4 ML phylogenies at every size:** One search covers all N >= 3 with zero size caps, lifting 30 small/medium alignments +67.4 LL in 2.68x less time, 15/15 large alignments (4k–10k) +689 to +139,037 LL, and lifting SILVA 20,000 +115,781 LL at 1.94x lower RAM (1.77 vs. 3.44 GB).
 - **Bootstrap-calibrated distant-rival supports:** Across 16 full 100-replicate bootstraps, false high-confidence splits (< 70% bootstrap) drop 99.3% (144 to 1; < 50% drops 85 to 0) and MAE drops 2.66x (0.1905 to 0.0717) while >= 90% recall rises (1,942 to 1,985).
 - **Whole-genome precision, calibrated homology & canonical missing data:** Length-scaled branch floor keeps exact 1 - exp(-k) supports on 10–24 Mb genomes; 0 false splits on all homogeneous nulls up to 10k DNA & 4k protein; PR #14 missing-code clamping and PR #16 minus-strand RNA U preservation.
@@ -24,7 +24,7 @@ For proteins it combines amino-acid substitutions (LG), predicted 3Di structural
 - **Structureless-noise runtime & 4k-protein RAM:** Unified Gamma-4 ML search with 64-rival supports runs longer on pure random sequences (10k random DNA 55.6 to 579.5 s; 4k random protein 86.4 to 1,265.1 s) and uses +0.01–0.23 GB more RAM on 4,000-taxon proteins (while cutting SILVA 5k–10k RAM 1.46–2.50x).
 - **Single-composition model & short-alignment limits:** Two-composition stars break single-composition GTR assumptions (20/1,940 false splits at 0.95 vs. 21 in v1.9.0). Single-column alignments cannot vary under resampling; very short alignments (< 10 columns) need caution.
 - **Seed variance, native builds & optional models:** Joint search+support seeding (`CLADON_SUPPORT_SEED`) shifts 1–18% of borderline calls across 6 seeds on large alignments (0 absent among called splits). `--c20` and `--indel` keep the legacy engine; native builds (`CLADON_NATIVE=1`, `cladon build-native`) disable FP contraction (`-ffp-contract=off`), so default trees match portable builds exactly on the same OS and math library; protein homology scores can differ in trailing digits.
-- **Null-star policy, MSA limits & open constants:** `align_and_tree()` returns `collapsed_null_star` when `homologous is False` (`infer_tree()` bypasses it). Proteins, 3Di, and RNA are directional. 7/56 `Balifam 1000` and 31/139 `extHomFam` trail FAMSA2 > 2 pp SP; against v1.10.0, 6 large families drop > 5 pp (`LRR` -14.6, `EFTU_2` -13.2, `PF13393` -9.1, `PF13378` -7.1, `transketolase_C` -6.2, `AAA` -5.4) while 60 gain > 5 pp; on large-N RNA two families drop > 5 pp (`RF00005` -6.2, `RF02913` -7.5), and on 15%-carrier tests `CBS` (-15.6) and `cyt5` (-7.9 `cpp_lite` / -9.9 `CladonESM35`) drop while overall carrier means rise +3.1 to +7.0 pp. Fifteen open internal constants are tracked (`0.65 * median_len` retired; 6 newly audited sensitive constants registered).
+- **Null-star policy, MSA limits & open constants:** `align_and_tree()` returns `collapsed_null_star` when `homologous is False` (`infer_tree()` bypasses it). Proteins, 3Di, and RNA are directional. 7/56 `Balifam 1000` and 31/139 `extHomFam` trail FAMSA2 > 2 pp SP; against v1.10.0, 6 large families drop > 5 pp (`LRR` -14.6, `EFTU_2` -13.2, `PF13393` -9.1, `PF13378` -7.1, `transketolase_C` -6.2, `AAA` -5.4) while 60 gain > 5 pp; on large-N RNA two families drop > 5 pp (`RF00005` -6.2, `RF02913` -7.5), and on 15%-carrier tests `CBS` (-15.6) and `cyt5` (-7.9 `cpp_lite` / -9.9 `CladonESM35`) drop while overall carrier means rise +3.1 to +7.0 pp. Against v1.11.0, `ehf1000-dev` moves -0.20 pp SP (`0.8171 -> 0.8151`, remaining +6.66 pp above FAMSA2), while across all 195 large families default-encoder mean SP is essentially unchanged overall (+0.10 pp; `ehf5000` +1.29 pp, `ehf10000` +1.51 pp, `balifam1000` +0.19 pp; 8/195 families drop > 5 pp — worst `helicase_NC` -21.1, `aadh` -9.3, `fkbp` -9.1, `C2` -7.7, `Ald_Xan_dh_1` -7.5 — alongside 9 gaining > 5 pp), and the `cpp_lite` fallback encoder gains +2.17 pp on full `BAliBASE 3`, +1.63 pp on `Mattbench`, and +0.68 pp on `Balifam 100` (default `CladonESM35` improves on full `BAliBASE 3` 0.9107 -> 0.9113, `HOMSTRAD` 0.8588 -> 0.8591, and `Balifam 100` 0.8999 -> 0.9003). Default-encoder protein sets above ~2,000 residues (`> 4M` pairwise cells) take ~1.5x longer at default settings (30.8 -> 46.1 s on simulated 8 x 2,100-aa homologs; up to 1.9–9.9x with homology calibration off on 2k–34k-aa pairs) because exact 4-pass tiled scoring runs per scoring pass while lifting long-pair SP (+0.52 pp `CladonESM35`, +1.94 pp `cpp_lite`) at equal RAM; AT-rich (95% AT, N = 1,000) random DNA widens 1.40x -> 1.72x with 0 false calls under the universal 1-nat drift time. Fourteen open internal constants are tracked (`_W_EMB = 2.0`, `0.5 * t_near`, and `0.02f` Taylor-2 retired in v1.12.0; 3-residue diagonal window `diag_k = 3` and `1.0`-nat KL drift target newly tracked).
 - **High-prevalence long insertions:** When many sequences in a large alignment carry a multi-kilobase insertion (e.g., 64 or 128 of 270 genomes carrying a 6.2-kb insertion), the homology-cubed backbone favors long carriers and peak RAM rises from 7.9 to 12.6 GB (64 carriers) and 7.3 to 17.4 GB (128 carriers); across 264 real protein and RNA families, the median peak-RAM ratio is 1.00 (max 2.00 on RF03087).
 
 ## Install and quick start
@@ -61,30 +61,31 @@ cladon run family.fasta --aln-out aligned.fasta --tree-out tree.nwk
 
 CPU only is fine: weights ship in the package, and the optional encoder module and PyTorch are imported lazily only when `CladonESM35` runs, keeping DNA, RNA, tree, and `cpp_lite` processes free of PyTorch.
 
-## What's new in v1.11.0
+## What's new in v1.12.0
 
-- **Subfamily-kernel Plan-7 MSA & adaptive Karlin-Altschul insert packing:** Coherence-weighted homology-cubed backbone (`L * c_soft^3`, retiring `0.65 * median_len`) and empirical-Bayes variance-shrunk subfamily kernels (`sigma0^2 = 1 / D_sk`) lift 177 `N ~ 1,000` protein families +5.82 pp over v1.10.0 (+6.02 pp over FAMSA2, narrowing mean width 4.98 to 4.41x), `ehf5000` +11.93 pp (+4.00 pp over FAMSA2), `ehf10000` +8.63 pp (+6.86 pp over FAMSA2), 15% multi-domain carriers (+3.09 pp ESM35, +6.96 pp `cpp_lite`), and 69 `rfam69` ncRNAs (0.8350 / 0.2538, narrower mean width 2.65 to 2.60x).
-- **Exact linear-space long-insert alignment & long-genome efficiency:** Large insert pairs above 32M cells route through exact Myers-Miller (1988) linear-space bi-affine alignment (memory linear in insert length) sharing the exact dense scoring and acceptance test (0.9971 recall on 5,900-bp shared insertions vs. 0.9896 in v1.10.0, 0.9970 on 2-carrier repeat-bearing inserts vs. 0.9637, and 1.34 GB vs. 1.44 GB on public 60 kb x 600 bp alignment), while 9,700-bp viral genomes cut peak RAM by 29% (7.138 to 5.089 GB) at equal partial-end recall (0.9999).
-- **Concurrency, hygiene & v1.10.0 polish:** Synchronizes lazy seriation inside parallel refinement via `std::call_once`, adds stable length sorting in `encoder.py`, preserves 499/499 Small-N parity and 4/4 polyubiquitin homology calls, deletes 490 dead lines, and normalizes `move_kernel` vectors (bit-exact on real trees; 15 open internal constants tracked honestly).
+- **1-step symmetric Jacobi Log-Sinkhorn EBA & local 3-mer Shannon EVT channel weighting (`_W_EMB = 2.0` retired):** Replaces fixed `w_emb = 2.0` with a local per-pair centered 3-mer diagonal extreme-value Shannon capacity weight `w_emb* = ln(1 + sum_er/d1 + sum_ec/d2)` over bit-exact transpose-symmetric Jacobi Log-Sinkhorn EBA matrices (with exact 64-row-tiled `O(M2)`-RAM parity above 4M cells and inside Myers-Miller above 32M cells). Lifts the pure-CPU `cpp_lite` fallback encoder across all small/medium protein suites (`BAliBASE 3` 386: +2.17 pp SP / +4.35 pp TC at ~4% less wall time, `Mattbench 34`: +1.63 / +0.96 pp ~1.6x faster, `Balifam 100`: +0.68 / +0.11 pp at equal speed under balanced order), keeps default `CladonESM35` essentially unchanged overall across all 195 large families (+0.10 pp; `ehf5000` +1.29 / +0.88 pp, `ehf10000` +1.51 / +0.83 pp, `balifam1000` +0.19 / +0.62 pp) while lifting `Mattbench 34` (+0.77 / +0.94 pp), full `BAliBASE 3` (`0.9107 -> 0.9113`), `HOMSTRAD` (`0.8588 -> 0.8591`), and `Balifam 100` (`0.8999 -> 0.9003`), and tightens `CladonESM35` random null widths at N = 32 (1.656 to 1.053x), N = 1,000 (1.422 to 1.294x), and N = 4,000 (2.800 to 1.329x) in 1.34–1.54x less time with 0 false calls.
+- **Two additional open constants retired, two newly tracked (15 - 3 + 2 = 14 open constants):** Replaces `(A_dim == 4) ? (0.5 * t_near) : t_near` in Plan-7 with universal 1-nat Karlin-Altschul null-drift inversion `D_KL(pi x pi || P_t) = 1.0` across all alphabets, and replaces the `0.02f` Taylor-2 short-branch crossover in `RatioEngine::flow` with the derived IEEE-754 binary32 3rd-order Lagrange remainder bound `(6 * eps_f32)^(1/3) = 0.0089431f`; tracks the 3-residue diagonal window (`diag_k = 3`) and `1.0`-nat KL drift target honestly.
+- **Zero-RAM pure-CPU acceleration & exact dense/linear parity:** Adds runtime-dispatched AVX2/AVX-512 register-blocked `cladon_encoder.hpp` (3.0–3.9x faster pure-CPU `cpp_lite` encoding, 0-bit diff, 0 FMA), zero-RAM `RatioEngine` leaf eigen-projections + quartet leaf pick + fused `multiply2` (1.0–1.24x faster pure-CPU phylogenies across 140–1,000 taxa), and original-orientation Step-2 acceptance inside Myers-Miller (18/18 bit-exact dense vs. linear protein parity).
 
-### v1.11.0 vs. v1.10.0 Paired Release Benchmarks
+### v1.12.0 vs. v1.11.0 Paired Release Benchmarks
 
-| Large-N Benchmark (paired) | v1.10.0 | v1.11.0 |
+| Benchmark (paired) | v1.11.0 | v1.12.0 |
 |---|---:|---:|
-| extHomFam 1000-dev (66) SP / TC | 0.7251 / 0.5853 | 0.8171 / 0.6783 |
-| Balifam 1000 (56) SP / TC | 0.8985 / 0.6607 | 0.8973 / 0.6583 |
-| extHomFam 1000-conf (55) SP / TC | 0.6983 / 0.5509 | 0.7768 / 0.6220 |
-| Combined 1,000-seq (177) SP / TC | 0.7717 / 0.5985 | 0.8299 / 0.6545 |
-| extHomFam 5000 (12) SP / TC | 0.6572 / 0.5098 | 0.7765 / 0.6491 |
-| extHomFam 10000 (6) SP / TC | 0.6420 / 0.5063 | 0.7283 / 0.5892 |
-| Large-N Rfam 69 ncRNA SP / TC | 0.8337 / 0.2469 | 0.8350 / 0.2538 |
-| Shared 5,900-bp insertion recall | 0.9896 | 0.9971 |
-| Viral 9,700-bp partial-end recall / RAM (GB) | 0.9999 / 7.138 | 0.9999 / 5.089 |
-| Random DNA 280 false calls / width | 0 / 1.203 | 0 / 1.676 |
-| Random DNA 1,000 false calls / width | 0 / 1.352 | 0 / 1.363 |
-| Random DNA 4,000 false calls / width | 0 / 1.004 | 0 / 1.132 |
-| Random DNA 10,000 false calls / width | 0 / 1.052 | 0 / 1.059 |
-| Random ESM35 4,000 false calls / width | 0 / 2.047 | 0 / 2.642 |
+| BAliBASE 3 (386, `cpp_lite`) SP / TC | 0.8552 / 0.5316 | 0.8769 / 0.5751 |
+| Balifam 100 (59, `cpp_lite`) SP / TC | 0.8487 / 0.5713 | 0.8555 / 0.5724 |
+| Mattbench 34 (`cpp_lite`) SP / TC | 0.3082 / 0.1868 | 0.3245 / 0.1964 |
+| Mattbench 34 (`CladonESM35`) SP / TC | 0.4005 / 0.2738 | 0.4082 / 0.2832 |
+| BAliBASE 3 RV11 (38, `CladonESM35`) SP / TC | 0.8018 / 0.5804 | 0.8017 / 0.5846 |
+| extHomFam 1000-dev (66) SP / TC | 0.8171 / 0.6783 | 0.8151 / 0.6742 |
+| Balifam 1000 (56) SP / TC | 0.8969 / 0.6574 | 0.8988 / 0.6636 |
+| extHomFam 1000-conf (55) SP / TC | 0.7768 / 0.6220 | 0.7763 / 0.6212 |
+| Combined 1,000-seq (177) SP / TC | 0.8298 / 0.6542 | 0.8295 / 0.6544 |
+| extHomFam 5000 (12) SP / TC | 0.7765 / 0.6491 | 0.7894 / 0.6579 |
+| extHomFam 10000 (6) SP / TC | 0.7283 / 0.5892 | 0.7434 / 0.5975 |
+| Large-N Rfam 69 ncRNA SP / TC | 0.8350 / 0.2538 | 0.8349 / 0.2511 |
+| Random ESM35 32 false calls / width | 0 / 1.656 | 0 / 1.053 |
+| Random ESM35 1,000 false calls / width | 0 / 1.422 | 0 / 1.294 |
+| Random ESM35 4,000 false calls / width | 0 / 2.800 | 0 / 1.329 |
 
 ## What's new in v1.10.0
 
@@ -235,7 +236,7 @@ Same-container paired on all 11/11 open matrices: CLADON v1.9.0 matches v1.8.0 M
 
 ![CLADON structural MSA benchmarks](figures/fig1_structural_msa_benchmarks.png)
 
-*Figure 1 reflects historical v1.1/v1.2 MSA benchmarks; see the v1.11.0 and v1.10.0 paired tables above for current measurements.*
+*Figure 1 reflects historical v1.1/v1.2 MSA benchmarks; see the v1.12.0 vs. v1.11.0 paired table above and `CHANGELOG.md` for current measurements.*
 
 | Suite (zero subsampling) | Clustal Omega 1.2.4 | MAFFT L-INS-i | MUSCLE 5.3 | CLADON v1.1.0 | **CLADON v1.2.0** | v1.2.0 homology recall |
 |---|---:|---:|---:|---:|---:|---:|
@@ -256,7 +257,7 @@ Scores are SP / TC. The two synthetic large-N rows expand the 14-sequence struct
 
 ![CLADON phylogeny and nucleotide/codon benchmarks](figures/fig2_phylo_accuracy_speed.png)
 
-*Figure 2 reflects historical v1.2.0 phylogeny benchmarks; see the v1.11.0 and v1.10.0 paired tables above for current likelihoods, supports, and RAM.*
+*Figure 2 reflects historical v1.2.0 phylogeny benchmarks; see the v1.12.0 vs. v1.11.0 paired table above and `CHANGELOG.md` for current likelihoods, supports, and RAM.*
 
 | Regime (32 taxa unless noted) | IQ-TREE 3.1.4 (nRF / s) | FastTree 2.2.0 (nRF / s) | CLADON v1.1.0 (nRF / s) | **CLADON v1.2.0 (nRF / s / model)** |
 |---|---:|---:|---:|---|
@@ -279,7 +280,7 @@ Comparator 32-taxon timings were single-threaded on CPU (retained from v1.1.0); 
 
 ![CLADON homology controls, encoder ablation and scaling](figures/fig3_nulls_ablation_scale.png)
 
-*Figure 3 reflects historical v1.1/v1.2 null and scaling plates; see the v1.11.0 and v1.10.0 paired tables above for current large-N null measurements.*
+*Figure 3 reflects historical v1.1/v1.2 null and scaling plates; see the v1.12.0 vs. v1.11.0 paired table above and `CHANGELOG.md` for current large-N null measurements.*
 
 All null tests below use α = 0.01 with zero encoder re-encoding.
 
@@ -327,7 +328,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 | Component | Regime transition | Behavior |
 |---|---|---|
 | Embedding storage | total residues > 500,000 | Stores 480-dim embeddings in an automatically unlinked float16 memory-mapped temp file (`used_fp16_mmap = 1`; `q3` and `qp` stay FP32 in RAM). |
-| Large-N MSA architecture | N ≤ 36 / ≤ 256 / > 256 | `complete` / `sparse_exact` progressive consistency / `plan7_medoid_hmm`: coherence-weighted homology-cubed backbone (`K_core = 64`, `L * c_soft^3`; `0.65 * median` retired in v1.11.0), empirical-Bayes variance-shrunk subfamily kernels (`sigma0^2 = 1 / D_sk`), Match-state classification (`occ >= 0.50` and `col_gamma >= 0.05`), Plan-7 position-specific Dirichlet transitions (`alpha0 = 1/sqrt(K_core)`), near-node CTMC profiles (`t_near` protein, `0.5 * t_near` DNA; KA beta fitted per family via `solve_ka_beta_from_sample`), and parallel 5-state projection + deterministic insert packing. |
+| Large-N MSA architecture | N ≤ 36 / ≤ 256 / > 256 | `complete` / `sparse_exact` progressive consistency / `plan7_medoid_hmm`: coherence-weighted homology-cubed backbone (`K_core = 64`, `L * c_soft^3`; `0.65 * median` retired in v1.11.0), empirical-Bayes variance-shrunk subfamily kernels (`sigma0^2 = 1 / D_sk`), Match-state classification (`occ >= 0.50` and `col_gamma >= 0.05`), Plan-7 position-specific Dirichlet transitions (`alpha0 = 1/sqrt(K_core)`), universal 1-nat Karlin-Altschul null-drift CTMC profiles (`D_KL(pi x pi || P_t) = 1.0` across all alphabets; `0.5 * t_near` retired in v1.12.0; KA beta fitted per family via `solve_ka_beta_from_sample`), and parallel 5-state projection + deterministic insert packing. |
 | Pair-HMM DP | L1·L2 ≤ 2.5M / ≤ 4M / > 4M | Flat 5-state DP / checkpointed O(L·sqrt(L)) full DP / empirical-null spaced-seed anchor-envelope banded checkpointed DP doubling width until `boundary_mass ≤ 1e-3`. |
 | Divergence scoring | L1·L2 ≤ 4M vs > 4M (all N) | Calibrated two-scale `logZ(t)` mixture with cached `(s_emb, s_pssm)` at every N vs single-bin anchor-banded Pair-HMM above 4M cells. |
 | Profile-profile MEA (N ≤ 256) | M1·M2 > 4,000,000 | Banded O(M·W) MEA DP doubling width on band touch with lazy isotonic seriation and scale-invariant `cov = total_edge_w / min(sum_wA, sum_wB)` (`cov / (cov + 0.01)`, `need_prof_score = (cov < 0.01)`). |
@@ -339,10 +340,10 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
 
 | Module | Constants and ranges | Role |
 |---|---|---|
-| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_emb=2.0`, `w_pssm=1.0`, `rho_3di=1.0`; EBA shift -0.5, variance floor 1e-6; CTMC mutual-information quadrature I(t)/H(pi) in {e^-1, e^-2}; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); direct 3Di one-hot 0.99; EM channel cache cap 256 MB | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
-| Bi-affine gap EM & Plan-7 HMM | Initial (d1, e1, d2, e2) = (0.030, 0.68, 0.006, 0.94) protein / (0.012, 0.86, 0.002, 0.96) nucleotide; priors `PRIOR_M=50`, `PRIOR_G=10`; Plan-7 activation `N > 256`, `K_core = 64` (14-fam sweep: K=32 0.7848, K=64 0.8398, K=128 0.8371), homology-cubed backbone `L * c_soft^3` (`0.65 * median` retired), adaptive Karlin-Altschul insert packing (`MAX_BLK = 12`, merge attempts `>= 3`, `MIN_INS_LEN = 4`, FWER `alpha = 0.05`; exact Myers-Miller linear-space > 32M cells), Match thresholds `occ >= 0.50` and `col_gamma >= 0.05` (open cliffs), Dirichlet pseudocount `alpha0 = 1/sqrt(K_core)` (= 0.125), near-node CTMC `t_near` (protein) / `0.5 * t_near` (DNA, open cliff; KA beta fitted via `solve_ka_beta_from_sample` for all alphabets); coverage blend `cov / (cov + 0.01)` with `min(sum_wA, sum_wB)` & `cov < 0.01` | Regularized gap adaptation and large-N Plan-7 Match-state projection |
+| Scoring and calibration | `w_seq=1.0`, `w_3di=1.0`, `w_pssm=1.0`, `rho_3di=1.0`; 1-step symmetric Jacobi Log-Sinkhorn EBA with local 3-mer Shannon EVT channel weight `w_emb* = ln(1 + e_r + e_c)` (`w_emb=2.0` retired in v1.12.0), EBA shift -0.5, variance floor 1e-6; CTMC mutual-information quadrature I(t)/H(pi) in {e^-1, e^-2}; 16-bin grid 0.12–3.12; log-evidence clamp [-16, 16]; Karlin-Altschul bracket [0.15, 4.50], diagonal exclusion 0.08; posterior prune 1e-3 (floor 5e-4); direct 3Di one-hot 0.99; EM channel cache cap 256 MB | Multi-channel log-odds, Karlin-Altschul scaling, and caching |
+| Bi-affine gap EM & Plan-7 HMM | Initial (d1, e1, d2, e2) = (0.030, 0.68, 0.006, 0.94) protein / (0.012, 0.86, 0.002, 0.96) nucleotide; priors `PRIOR_M=50`, `PRIOR_G=10`; Plan-7 activation `N > 256`, `K_core = 64` (14-fam sweep: K=32 0.7848, K=64 0.8398, K=128 0.8371), homology-cubed backbone `L * c_soft^3` (`0.65 * median` retired), adaptive Karlin-Altschul insert packing (`MAX_BLK = 12`, merge attempts `>= 3`, `MIN_INS_LEN = 4`, FWER `alpha = 0.05`; exact Myers-Miller linear-space > 32M cells), Match thresholds `occ >= 0.50` and `col_gamma >= 0.05` (open cliffs), Dirichlet pseudocount `alpha0 = 1/sqrt(K_core)` (= 0.125), universal 1-nat Karlin-Altschul null-drift time `D_KL(pi x pi || P_t) = 1.0` (`0.5 * t_near` retired in v1.12.0; KA beta fitted via `solve_ka_beta_from_sample` for all alphabets); coverage blend `cov / (cov + 0.01)` with `min(sum_wA, sum_wB)` & `cov < 0.01` | Regularized gap adaptation and large-N Plan-7 Match-state projection |
 | Homology and ORF tests | Nominal α = 0.01; null weights `(1, 1, 0, 1)` protein / `(1, 0, 0, 0)` nucleotide; protein pLM trim `min(10, max(0, (L - 15) / 4))`; 2D Legendre degree 3; B = 5 forward blocks; up to 32 SHA-256-ordered pairs; finite `NaN`/`Inf` guards; ORF test L ≥ 60 nt, ≥ 20 codons, ≥ 90% stop-free across all 6 frames | Orientation-preserving null calibration and automatic coding detection |
-| Unified Gamma-4 phylogeny & support | Zero size caps (`N >= 3`); L-BFGS history `m = 16`; Gamma4 4-term Cornish–Fisher `alpha >= 1e3` (< 3e-10 vs. SciPy), `alpha in [0.02, 1e6]`; length-scaled branch floor `min(1e-7, 0.01 / M)` and cap `10.0`; Taylor-2 flow crossover `0.02` (`max_abs_err <= 8.8e-7`); L2 piece size `~512 KiB`, memory group `2^25`; escape/climb improvement share `0.1`; derived rival extremum `sqrt(2 ln 1112)` bounded at `MAX_PLACES = 64` rivals/subtree; RELL draws `B = 1,112` (Walker alias `<= 65,536` sites, Poisson/normal above), tie floor `max(1e-4, resolution(LL))`, dimensionless `orig_slope <= 0` zero-length support; `--collapse-polytomies` default 0.95 | Unified ML tree search, model fitting, and bootstrap-calibrated branch support |
+| Unified Gamma-4 phylogeny & support | Zero size caps (`N >= 3`); L-BFGS history `m = 16`; Gamma4 4-term Cornish–Fisher `alpha >= 1e3` (< 3e-10 vs. SciPy), `alpha in [0.02, 1e6]`; length-scaled branch floor `min(1e-7, 0.01 / M)` and cap `10.0`; derived IEEE-754 binary32 Lagrange remainder Taylor-2 flow crossover `(6 * eps_f32)^(1/3) = 0.0089431` (`0.02` retired in v1.12.0); L2 piece size `~512 KiB`, memory group `2^25`; escape/climb improvement share `0.1`; derived rival extremum `sqrt(2 ln 1112)` bounded at `MAX_PLACES = 64` rivals/subtree; RELL draws `B = 1,112` (Walker alias `<= 65,536` sites, Poisson/normal above), tie floor `max(1e-4, resolution(LL))`, dimensionless `orig_slope <= 0` zero-length support; `--collapse-polytomies` default 0.95 | Unified ML tree search, model fitting, and bootstrap-calibrated branch support |
 
 </details>
 
@@ -353,7 +354,7 @@ All null tests below use α = 0.01 with zero encoder re-encoding.
   author  = {Tarashansky, Alexander},
   title   = {CLADON: Structure-Aware Multiple Sequence Alignment and Phylogenetic Tree Inference},
   year    = {2026},
-  version = {1.11.0},
+  version = {1.12.0},
   url     = {https://github.com/openevidence/cladon},
   license = {MIT}
 }

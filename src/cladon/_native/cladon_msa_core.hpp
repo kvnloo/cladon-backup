@@ -259,7 +259,315 @@ static inline void msa_gemm_nt(const float* __restrict A, const float* __restric
     }
 }
 
+// 1-Step Symmetric Jacobi Asymmetric-Capacity Log-Sinkhorn EBA De-Crowding +
+// Local Centered 3-Mer Diagonal Shannon EVT Channel Weight (retires _W_EMB = 2.0; tracks diag_k = 3;
+// 100% local per-pair and 100% transpose/role-swap bit-exact: out(v, u) == out(u, v)^T):
+static inline void eba_standardize_weighted_inplace(float* M, int M1, int M2, const double* wa = nullptr, const double* wb = nullptr) {
+    std::vector<double> csum(M2, 0.0), csq(M2, 0.0);
+    std::vector<float> rmu(M1), rinv(M1), cmu(M2), cinv(M2);
+    double swa = 0.0, swb = 0.0;
+    if (wa) { for (int i = 0; i < M1; ++i) swa += wa[i]; } else swa = (double)M1;
+    if (wb) { for (int j = 0; j < M2; ++j) swb += wb[j]; } else swb = (double)M2;
+    for (int i = 0; i < M1; ++i) {
+        const float* row = M + (size_t)i * M2;
+        const double wi = wa ? wa[i] : 1.0;
+        double rs = 0.0, r2 = 0.0;
+        for (int j = 0; j < M2; ++j) {
+            const double v = (double)row[j];
+            const double wj = wb ? wb[j] : 1.0;
+            rs += wj * v; r2 += wj * v * v;
+            csum[j] += wi * v; csq[j] += wi * v * v;
+        }
+        const double m = rs / std::max(1e-12, swb);
+        rmu[i] = (float)m;
+        rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 / std::max(1e-12, swb) - m * m)));
+    }
+    for (int j = 0; j < M2; ++j) {
+        const double m = csum[j] / std::max(1e-12, swa);
+        cmu[j] = (float)m;
+        cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] / std::max(1e-12, swa) - m * m)));
+    }
+    for (int i = 0; i < M1; ++i) {
+        float* row = M + (size_t)i * M2;
+        const float rm = rmu[i], ri = rinv[i];
+        #pragma omp simd
+        for (int j = 0; j < M2; ++j) {
+            float c = row[j];
+            row[j] = 0.5f * ((c - rm) * ri + (c - cmu[j]) * cinv[j]);
+        }
+    }
+}
+
+static inline float compute_shannon_diag3_evt_weight(const float* Z, int M1, int M2) {
+    if (M1 < 2 || M2 < 2) return 1.0f;
+    const bool use_d3 = (M1 >= 3 && M2 >= 3);
+    const int d1 = use_d3 ? (M1 - 2) : M1;
+    const int d2 = use_d3 ? (M2 - 2) : M2;
+    const double inv_d1 = 1.0 / (double)std::max(1, d1), inv_d2 = 1.0 / (double)std::max(1, d2);
+    const float tau_r = std::sqrt(2.0f * std::log((float)std::max(2, d2)));
+    const float tau_c = std::sqrt(2.0f * std::log((float)std::max(2, d1)));
+    const float inv_rt3 = 0.5773502691896258f; // 1 / sqrt(3)
+    std::vector<float> cmx(d2, -1e30f);
+    double sum_er = 0.0;
+    for (int i = 0; i < d1; ++i) {
+        float rmx = -1e30f;
+        if (use_d3) {
+            const float* r0 = Z + (size_t)i * M2;
+            const float* r1 = Z + (size_t)(i + 1) * M2;
+            const float* r2 = Z + (size_t)(i + 2) * M2;
+            for (int j = 0; j < d2; ++j) {
+                float v = (r0[j] + r1[j + 1] + r2[j + 2]) * inv_rt3;
+                if (v > rmx) rmx = v;
+                if (v > cmx[j]) cmx[j] = v;
+            }
+        } else {
+            const float* r0 = Z + (size_t)i * M2;
+            for (int j = 0; j < d2; ++j) {
+                float v = r0[j];
+                if (v > rmx) rmx = v;
+                if (v > cmx[j]) cmx[j] = v;
+            }
+        }
+        if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
+    }
+    double sum_ec = 0.0;
+    for (int j = 0; j < d2; ++j) {
+        if (cmx[j] > tau_c) sum_ec += (double)(cmx[j] - tau_c);
+    }
+    return (float)std::log1p(sum_er * inv_d1 + sum_ec * inv_d2);
+}
+
+static inline float sym_jacobi_sinkhorn1_eba(float* M, int M1, int M2, const double* wa = nullptr, const double* wb = nullptr) {
+    if (M1 <= 0 || M2 <= 0) return 0.0f;
+    eba_standardize_weighted_inplace(M, M1, M2, wa, wb);
+    const int M_max = std::max({1, M1, M2});
+    const float log_mmax = std::log((float)M_max);
+    const int row_slack = std::max(0, M1 - M2);
+    const int col_slack = std::max(0, M2 - M1);
+    const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
+    const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
+    std::vector<float> rmax_v(M1, (row_slack > 0) ? log_rslack : -1e30f);
+    std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
+    for (int i = 0; i < M1; ++i) {
+        const float* row = M + (size_t)i * M2;
+        float rmx = rmax_v[i];
+        for (int j = 0; j < M2; ++j) {
+            float v = row[j];
+            if (v > rmx) rmx = v;
+            if (v > cmax_v[j]) cmax_v[j] = v;
+        }
+        rmax_v[i] = rmx;
+    }
+    std::vector<float> alpha(M1), beta(M2);
+    std::vector<double> col_acc(M2, 0.0);
+    if (col_slack > 0) {
+        for (int j = 0; j < M2; ++j) col_acc[j] = (double)std::exp(log_cslack - cmax_v[j]);
+    }
+    for (int i = 0; i < M1; ++i) {
+        const float* row = M + (size_t)i * M2;
+        const float rmx = rmax_v[i];
+        double racc = (row_slack > 0) ? (double)std::exp(log_rslack - rmx) : 0.0;
+        const float* cm = cmax_v.data();
+        double* ca = col_acc.data();
+        for (int j = 0; j < M2; ++j) {
+            racc += (double)std::exp(row[j] - rmx);
+            ca[j] += (double)std::exp(row[j] - cm[j]);
+        }
+        alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
+    }
+    for (int j = 0; j < M2; ++j) {
+        beta[j] = 0.5f * (cmax_v[j] + (float)std::log(std::max(col_acc[j], 1e-30)) - log_mmax);
+    }
+    for (int i = 0; i < M1; ++i) {
+        float* row = M + (size_t)i * M2;
+        const float ai = alpha[i];
+        const float* bp = beta.data();
+        #pragma omp simd
+        for (int j = 0; j < M2; ++j) row[j] -= (ai + bp[j]);
+    }
+    eba_standardize_weighted_inplace(M, M1, M2, wa, wb);
+    return compute_shannon_diag3_evt_weight(M, M1, M2);
+}
+
+struct StridedJacobiSinkhornEBA {
+    float w_evt = 1.0f;
+    std::vector<float> rmu, rinv, cmu, cinv, alpha, beta, rmu2, rinv2, cmu2, cinv2;
+
+    static inline float dot_vec(const float* a, const float* b, int D) {
+        float s = 0.0f;
+        #pragma omp simd reduction(+:s)
+        for (int d = 0; d < D; ++d) s += a[d] * b[d];
+        return s;
+    }
+
+    // Exact 64-row tiled O(M2)-RAM 1-step symmetric Jacobi Log-Sinkhorn EBA +
+    // exact contiguous 3-mer diagonal Shannon EVT channel weight (zero stride grid,
+    // matches dense sym_jacobi_sinkhorn1_eba across shifted/unequal >4M pairs!).
+    void init(const float* E1, int M1, const float* E2, int M2, int D) {
+        rmu.assign(M1, 0.0f); rinv.assign(M1, 1.0f);
+        cmu.assign(M2, 0.0f); cinv.assign(M2, 1.0f);
+        alpha.assign(M1, 0.0f); beta.assign(M2, 0.0f);
+        rmu2.assign(M1, 0.0f); rinv2.assign(M1, 1.0f);
+        cmu2.assign(M2, 0.0f); cinv2.assign(M2, 1.0f);
+        w_evt = 1.0f;
+        if (M1 <= 0 || M2 <= 0 || D <= 0) return;
+
+        constexpr int TILE_R = 64;
+        std::vector<float> tile((size_t)std::min(M1, TILE_R) * M2);
+
+        // Pass 1: Exact first-stage EBA row & column means/stds over all M1 * M2 cells.
+        std::vector<double> csum(M2, 0.0), csq(M2, 0.0);
+        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+            const int bh = std::min(TILE_R, M1 - i0);
+            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+            for (int r = 0; r < bh; ++r) {
+                const float* row = tile.data() + (size_t)r * M2;
+                double rs = 0.0, r2 = 0.0;
+                for (int j = 0; j < M2; ++j) {
+                    const double v = (double)row[j];
+                    rs += v; r2 += v * v;
+                    csum[j] += v; csq[j] += v * v;
+                }
+                const double m = rs / (double)M2;
+                rmu[i0 + r] = (float)m;
+                rinv[i0 + r] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 / (double)M2 - m * m)));
+            }
+        }
+        for (int j = 0; j < M2; ++j) {
+            const double m = csum[j] / (double)M1;
+            cmu[j] = (float)m;
+            cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] / (double)M1 - m * m)));
+        }
+
+        // Pass 2: Exact simultaneous 1-step Jacobi Log-Sinkhorn duals (alpha, beta) with online LSE in double.
+        const int M_max = std::max({1, M1, M2});
+        const float log_mmax = std::log((float)M_max);
+        const int row_slack = std::max(0, M1 - M2);
+        const int col_slack = std::max(0, M2 - M1);
+        const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
+        const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
+        std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
+        std::vector<double> col_acc(M2, (col_slack > 0) ? 1.0 : 0.0);
+        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+            const int bh = std::min(TILE_R, M1 - i0);
+            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+            for (int r = 0; r < bh; ++r) {
+                const int i = i0 + r;
+                float* row = tile.data() + (size_t)r * M2;
+                const float rm = rmu[i], ri = rinv[i];
+                float rmx = (row_slack > 0) ? log_rslack : -1e30f;
+                for (int j = 0; j < M2; ++j) {
+                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                    row[j] = z1;
+                    if (z1 > rmx) rmx = z1;
+                    const float cm = cmax_v[j];
+                    if (z1 > cm) {
+                        col_acc[j] = (cm > -1e29f) ? (col_acc[j] * std::exp((double)cm - (double)z1) + 1.0) : 1.0;
+                        cmax_v[j] = z1;
+                    } else {
+                        col_acc[j] += std::exp((double)z1 - (double)cm);
+                    }
+                }
+                double racc = (row_slack > 0) ? std::exp((double)log_rslack - (double)rmx) : 0.0;
+                for (int j = 0; j < M2; ++j) racc += std::exp((double)row[j] - (double)rmx);
+                alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
+            }
+        }
+        for (int j = 0; j < M2; ++j) {
+            beta[j] = 0.5f * (cmax_v[j] + (float)std::log(std::max(col_acc[j], 1e-30)) - log_mmax);
+        }
+
+        // Pass 3: Exact post-Sinkhorn second-stage EBA row & column means/stds.
+        std::fill(csum.begin(), csum.end(), 0.0);
+        std::fill(csq.begin(), csq.end(), 0.0);
+        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+            const int bh = std::min(TILE_R, M1 - i0);
+            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+            for (int r = 0; r < bh; ++r) {
+                const int i = i0 + r;
+                const float* row = tile.data() + (size_t)r * M2;
+                const float rm = rmu[i], ri = rinv[i], ai = alpha[i];
+                double rs = 0.0, r2 = 0.0;
+                for (int j = 0; j < M2; ++j) {
+                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                    const double u = (double)(z1 - (ai + beta[j]));
+                    rs += u; r2 += u * u;
+                    csum[j] += u; csq[j] += u * u;
+                }
+                const double m = rs / (double)M2;
+                rmu2[i] = (float)m;
+                rinv2[i] = (float)(1.0 / std::sqrt(std::max(1e-6, r2 / (double)M2 - m * m)));
+            }
+        }
+        for (int j = 0; j < M2; ++j) {
+            const double m = csum[j] / (double)M1;
+            cmu2[j] = (float)m;
+            cinv2[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csq[j] / (double)M1 - m * m)));
+        }
+
+        // Pass 4: Exact contiguous 3-mer diagonal Shannon EVT weight in O(M2) RAM!
+        if (M1 < 2 || M2 < 2) { w_evt = 1.0f; return; }
+        const bool use_d3 = (M1 >= 3 && M2 >= 3);
+        const int d1 = use_d3 ? (M1 - 2) : M1;
+        const int d2 = use_d3 ? (M2 - 2) : M2;
+        const double inv_d1 = 1.0 / (double)std::max(1, d1), inv_d2 = 1.0 / (double)std::max(1, d2);
+        const float tau_r = std::sqrt(2.0f * std::log((float)std::max(2, d2)));
+        const float tau_c = std::sqrt(2.0f * std::log((float)std::max(2, d1)));
+        const float inv_rt3 = 0.5773502691896258f;
+        std::vector<float> cmx(d2, -1e30f);
+        std::vector<float> prev2(M2), prev1(M2), cur(M2);
+        double sum_er = 0.0;
+        for (int i0 = 0; i0 < M1; i0 += TILE_R) {
+            const int bh = std::min(TILE_R, M1 - i0);
+            msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
+            for (int r = 0; r < bh; ++r) {
+                const int i = i0 + r;
+                const float* row = tile.data() + (size_t)r * M2;
+                const float rm = rmu[i], ri = rinv[i], ai = alpha[i], rm2 = rmu2[i], ri2 = rinv2[i];
+                for (int j = 0; j < M2; ++j) {
+                    const float z1 = 0.5f * ((row[j] - rm) * ri + (row[j] - cmu[j]) * cinv[j]);
+                    const float u = z1 - (ai + beta[j]);
+                    cur[j] = 0.5f * ((u - rm2) * ri2 + (u - cmu2[j]) * cinv2[j]);
+                }
+                if (use_d3) {
+                    if (i >= 2) {
+                        float rmx = -1e30f;
+                        for (int j = 0; j < d2; ++j) {
+                            const float v = (prev2[j] + prev1[j + 1] + cur[j + 2]) * inv_rt3;
+                            if (v > rmx) rmx = v;
+                            if (v > cmx[j]) cmx[j] = v;
+                        }
+                        if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
+                    }
+                    prev2.swap(prev1);
+                    prev1.swap(cur);
+                } else {
+                    float rmx = -1e30f;
+                    for (int j = 0; j < d2; ++j) {
+                        const float v = cur[j];
+                        if (v > rmx) rmx = v;
+                        if (v > cmx[j]) cmx[j] = v;
+                    }
+                    if (rmx > tau_r) sum_er += (double)(rmx - tau_r);
+                }
+            }
+        }
+        double sum_ec = 0.0;
+        for (int j = 0; j < d2; ++j) {
+            if (cmx[j] > tau_c) sum_ec += (double)(cmx[j] - tau_c);
+        }
+        w_evt = (float)std::log1p(sum_er * inv_d1 + sum_ec * inv_d2);
+    }
+
+    inline float eval(const float* E1, const float* E2, int D, int i, int j) const {
+        float d = dot_vec(E1 + (size_t)i * D, E2 + (size_t)j * D, D);
+        float u = 0.5f * ((d - rmu[i]) * rinv[i] + (d - cmu[j]) * cinv[j]) - (alpha[i] + beta[j]);
+        return 0.5f * ((u - rmu2[i]) * rinv2[i] + (u - cmu2[j]) * cinv2[j]);
+    }
+};
+
 struct SharedEdgeChannels {
+    float w_emb_evt = 1.0f;
     int L1 = 0, L2 = 0;
     std::vector<float> s_emb;   // [L1 * L2] unshifted 0.5*(z_row + z_col), or empty
     std::vector<float> s_pssm;  // [L1 * L2] log Soding co-emission, or empty
@@ -543,68 +851,8 @@ static void build_shared_edge_channels(
         for (int i = 0; i < L1; ++i) read_unit_emb_row(zp_f32_1, zp_f16_1, i, D_emb, E1.data() + (size_t)i * D_emb);
         for (int j = 0; j < L2; ++j) read_unit_emb_row(zp_f32_2, zp_f16_2, idx2(j), D_emb, E2.data() + (size_t)j * D_emb);
         out.s_emb.resize((size_t)L1 * L2);
-        std::vector<float> rmu(L1), rinv(L1), cmu(L2), cinv(L2);
-        std::vector<double> csum(L2, 0.0), csum2(L2, 0.0);
-        int i = 0;
-        for (; i + 3 < L1; i += 4) {
-            const float* a0 = E1.data() + (size_t)(i + 0) * D_emb;
-            const float* a1 = E1.data() + (size_t)(i + 1) * D_emb;
-            const float* a2 = E1.data() + (size_t)(i + 2) * D_emb;
-            const float* a3 = E1.data() + (size_t)(i + 3) * D_emb;
-            float* c0 = out.s_emb.data() + (size_t)(i + 0) * L2;
-            float* c1 = out.s_emb.data() + (size_t)(i + 1) * L2;
-            float* c2 = out.s_emb.data() + (size_t)(i + 2) * L2;
-            float* c3 = out.s_emb.data() + (size_t)(i + 3) * L2;
-            double rs0=0, r20=0, rs1=0, r21=0, rs2=0, r22=0, rs3=0, r23=0;
-            for (int j = 0; j < L2; ++j) {
-                const float* b = E2.data() + (size_t)j * D_emb;
-                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                #pragma omp simd reduction(+:d0,d1,d2,d3)
-                for (int d = 0; d < D_emb; ++d) {
-                    float bv = b[d];
-                    d0 += a0[d] * bv; d1 += a1[d] * bv; d2 += a2[d] * bv; d3 += a3[d] * bv;
-                }
-                c0[j] = d0; c1[j] = d1; c2[j] = d2; c3[j] = d3;
-                double v0=d0, v1=d1, v2=d2, v3=d3;
-                rs0 += v0; r20 += v0 * v0; rs1 += v1; r21 += v1 * v1;
-                rs2 += v2; r22 += v2 * v2; rs3 += v3; r23 += v3 * v3;
-                csum[j] += v0 + v1 + v2 + v3;
-                csum2[j] += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-            }
-            double m0 = rs0 / L2; rmu[i+0] = (float)m0; rinv[i+0] = (float)(1.0 / std::sqrt(std::max(1e-6, r20 / L2 - m0 * m0)));
-            double m1 = rs1 / L2; rmu[i+1] = (float)m1; rinv[i+1] = (float)(1.0 / std::sqrt(std::max(1e-6, r21 / L2 - m1 * m1)));
-            double m2 = rs2 / L2; rmu[i+2] = (float)m2; rinv[i+2] = (float)(1.0 / std::sqrt(std::max(1e-6, r22 / L2 - m2 * m2)));
-            double m3 = rs3 / L2; rmu[i+3] = (float)m3; rinv[i+3] = (float)(1.0 / std::sqrt(std::max(1e-6, r23 / L2 - m3 * m3)));
-        }
-        for (; i < L1; ++i) {
-            const float* e1 = E1.data() + (size_t)i * D_emb;
-            float* crow = out.s_emb.data() + (size_t)i * L2;
-            double rs = 0.0, rs2 = 0.0;
-            for (int j = 0; j < L2; ++j) {
-                const float* e2 = E2.data() + (size_t)j * D_emb;
-                float dot = 0.0f;
-                #pragma omp simd reduction(+:dot)
-                for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                crow[j] = dot;
-                double v = (double)dot;
-                rs += v; rs2 += v * v;
-                csum[j] += v; csum2[j] += v * v;
-            }
-            double m = rs / L2;
-            rmu[i] = (float)m; rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, rs2 / L2 - m * m)));
-        }
-        for (int j = 0; j < L2; ++j) {
-            double m = csum[j] / L1;
-            cmu[j] = (float)m; cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, csum2[j] / L1 - m * m)));
-        }
-        for (int r = 0; r < L1; ++r) {
-            float* crow = out.s_emb.data() + (size_t)r * L2;
-            float m1 = rmu[r], iv1 = rinv[r];
-            for (int j = 0; j < L2; ++j) {
-                float c = crow[j];
-                crow[j] = 0.5f * ((c - m1) * iv1 + (c - cmu[j]) * cinv[j]);
-            }
-        }
+        msa_gemm_nt(E1.data(), E2.data(), out.s_emb.data(), L1, L2, D_emb);
+        out.w_emb_evt = sym_jacobi_sinkhorn1_eba(out.s_emb.data(), L1, L2);
     }
 
     if (want_pssm && qp_1 && qp_2 && A_dim == 20) {
@@ -709,9 +957,11 @@ static void compute_multichannel_scores_banded(
 
     bool has_emb = (w_emb > 0.0f && D_emb > 0 && (use_shared_emb || (zp_f32_1 && zp_f32_2) || (zp_f16_1 && zp_f16_2)));
     std::vector<float> E1, E2, rmu, rinv, cmu, cinv;
+    StridedJacobiSinkhornEBA strided_sink;
     if (use_shared_emb) {
+        const float we_sh = w_emb * shared->w_emb_evt;
         for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) {
-            out.vals[idx] = w_emb * (shared->s_emb[idx] + emb_shift);
+            out.vals[idx] = we_sh * (shared->s_emb[idx] + emb_shift);
         }
     } else if (has_emb) {
         E1.resize((size_t)L1 * D_emb);
@@ -723,115 +973,17 @@ static void compute_multichannel_scores_banded(
         if (full) {
             // Exact bidirectional row/column Z-score over full matrix
             std::vector<float> C_tmp((size_t)L1 * L2);
-            std::vector<double> csum(L2, 0.0), csum2(L2, 0.0);
-            int i = 0;
-            for (; i + 3 < L1; i += 4) {
-                const float* a0 = E1.data() + (size_t)(i + 0) * D_emb;
-                const float* a1 = E1.data() + (size_t)(i + 1) * D_emb;
-                const float* a2 = E1.data() + (size_t)(i + 2) * D_emb;
-                const float* a3 = E1.data() + (size_t)(i + 3) * D_emb;
-                float* c0 = C_tmp.data() + (size_t)(i + 0) * L2;
-                float* c1 = C_tmp.data() + (size_t)(i + 1) * L2;
-                float* c2 = C_tmp.data() + (size_t)(i + 2) * L2;
-                float* c3 = C_tmp.data() + (size_t)(i + 3) * L2;
-                double rs0=0, r20=0, rs1=0, r21=0, rs2=0, r22=0, rs3=0, r23=0;
-                for (int j = 0; j < L2; ++j) {
-                    const float* b = E2.data() + (size_t)j * D_emb;
-                    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-                    #pragma omp simd reduction(+:d0,d1,d2,d3)
-                    for (int d = 0; d < D_emb; ++d) {
-                        float bv = b[d];
-                        d0 += a0[d] * bv; d1 += a1[d] * bv; d2 += a2[d] * bv; d3 += a3[d] * bv;
-                    }
-                    c0[j] = d0; c1[j] = d1; c2[j] = d2; c3[j] = d3;
-                    double v0=d0, v1=d1, v2=d2, v3=d3;
-                    rs0 += v0; r20 += v0 * v0; rs1 += v1; r21 += v1 * v1;
-                    rs2 += v2; r22 += v2 * v2; rs3 += v3; r23 += v3 * v3;
-                    csum[j] += v0 + v1 + v2 + v3;
-                    csum2[j] += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3;
-                }
-                double m0 = rs0 / L2; rmu[i+0] = (float)m0; rinv[i+0] = (float)(1.0 / std::sqrt(std::max(1e-6, r20 / L2 - m0 * m0)));
-                double m1 = rs1 / L2; rmu[i+1] = (float)m1; rinv[i+1] = (float)(1.0 / std::sqrt(std::max(1e-6, r21 / L2 - m1 * m1)));
-                double m2 = rs2 / L2; rmu[i+2] = (float)m2; rinv[i+2] = (float)(1.0 / std::sqrt(std::max(1e-6, r22 / L2 - m2 * m2)));
-                double m3 = rs3 / L2; rmu[i+3] = (float)m3; rinv[i+3] = (float)(1.0 / std::sqrt(std::max(1e-6, r23 / L2 - m3 * m3)));
-            }
-            for (; i < L1; ++i) {
-                const float* e1 = E1.data() + (size_t)i * D_emb;
-                float* crow = C_tmp.data() + (size_t)i * L2;
-                double rs = 0.0, rs2 = 0.0;
-                for (int j = 0; j < L2; ++j) {
-                    const float* e2 = E2.data() + (size_t)j * D_emb;
-                    float dot = 0.0f;
-                    #pragma omp simd reduction(+:dot)
-                    for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                    crow[j] = dot;
-                    double v = (double)dot;
-                    rs += v; rs2 += v * v;
-                    csum[j] += v; csum2[j] += v * v;
-                }
-                double m = rs / L2;
-                double var = std::max(1e-6, rs2 / L2 - m * m);
-                rmu[i] = (float)m; rinv[i] = (float)(1.0 / std::sqrt(var));
-            }
-            for (int j = 0; j < L2; ++j) {
-                double m = csum[j] / L1;
-                double var = std::max(1e-6, csum2[j] / L1 - m * m);
-                cmu[j] = (float)m; cinv[j] = (float)(1.0 / std::sqrt(var));
-            }
-            for (int i = 0; i < L1; ++i) {
-                float* srow = out.vals.data() + out.row_off[i];
-                const float* crow = C_tmp.data() + (size_t)i * L2;
-                float m1 = rmu[i], iv1 = rinv[i];
-                for (int j = 0; j < L2; ++j) {
-                    float c = crow[j];
-                    srow[j] = w_emb * (0.5f * ((c - m1) * iv1 + (c - cmu[j]) * cinv[j]) + emb_shift);
-                }
-            }
+            msa_gemm_nt(E1.data(), E2.data(), C_tmp.data(), L1, L2, D_emb);
+            const float we_f = w_emb * sym_jacobi_sinkhorn1_eba(C_tmp.data(), L1, L2);
+            for (size_t idx = 0; idx < (size_t)L1 * L2; ++idx) out.vals[idx] = we_f * (C_tmp[idx] + emb_shift);
         } else {
-            // O(L * 64) background row/col mean & std via deterministic strided 64-point reference sample!
-            // Zero L1*L2 memory allocation even for 35k aa proteins!
-            int s2 = std::max(1, L2 / 64), s1 = std::max(1, L1 / 64);
-            std::vector<int> jsamp, isamp;
-            for (int j = 0; j < L2; j += s2) jsamp.push_back(j);
-            for (int i = 0; i < L1; i += s1) isamp.push_back(i);
+            strided_sink.init(E1.data(), L1, E2.data(), L2, D_emb);
+            const float we_st = w_emb * strided_sink.w_evt;
             for (int i = 0; i < L1; ++i) {
-                const float* e1 = E1.data() + (size_t)i * D_emb;
-                double rs = 0.0, rs2 = 0.0;
-                for (int j : jsamp) {
-                    const float* e2 = E2.data() + (size_t)j * D_emb;
-                    float dot = 0.0f;
-                    #pragma omp simd reduction(+:dot)
-                    for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                    rs += dot; rs2 += (double)dot * dot;
-                }
-                double m = rs / jsamp.size();
-                rmu[i] = (float)m; rinv[i] = (float)(1.0 / std::sqrt(std::max(1e-6, rs2 / jsamp.size() - m * m)));
-            }
-            for (int j = 0; j < L2; ++j) {
-                const float* e2 = E2.data() + (size_t)j * D_emb;
-                double cs = 0.0, cs2 = 0.0;
-                for (int i : isamp) {
-                    const float* e1 = E1.data() + (size_t)i * D_emb;
-                    float dot = 0.0f;
-                    #pragma omp simd reduction(+:dot)
-                    for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                    cs += dot; cs2 += (double)dot * dot;
-                }
-                double m = cs / isamp.size();
-                cmu[j] = (float)m; cinv[j] = (float)(1.0 / std::sqrt(std::max(1e-6, cs2 / isamp.size() - m * m)));
-            }
-            // Populate EBA strictly inside band [jlo[i], jhi[i]]
-            for (int i = 0; i < L1; ++i) {
-                const float* e1 = E1.data() + (size_t)i * D_emb;
                 float* srow = out.vals.data() + out.row_off[i];
-                float m1 = rmu[i], iv1 = rinv[i];
                 int lo = out.jlo[i], hi = out.jhi[i];
                 for (int j = lo; j <= hi; ++j) {
-                    const float* e2 = E2.data() + (size_t)j * D_emb;
-                    float dot = 0.0f;
-                    #pragma omp simd reduction(+:dot)
-                    for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                    srow[j - lo] = w_emb * (0.5f * ((dot - m1) * iv1 + (dot - cmu[j]) * cinv[j]) + emb_shift);
+                    srow[j - lo] = we_st * (strided_sink.eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
                 }
             }
         }
@@ -883,12 +1035,7 @@ static void compute_multichannel_scores_banded(
                 } else {
                     float sc = score_pair_channels(i, j);
                     if (has_emb) {
-                        const float* e1 = E1.data() + (size_t)i * D_emb;
-                        const float* e2 = E2.data() + (size_t)j * D_emb;
-                        float dot = 0.0f;
-                        #pragma omp simd reduction(+:dot)
-                        for (int d = 0; d < D_emb; ++d) dot += e1[d] * e2[d];
-                        sc += w_emb * (0.5f * ((dot - rmu[i]) * rinv[i] + (dot - cmu[j]) * cinv[j]) + emb_shift);
+                        sc += (w_emb * strided_sink.w_evt) * (strided_sink.eval(E1.data(), E2.data(), D_emb, i, j) + emb_shift);
                     }
                     ka_samp.push_back((double)sc);
                 }

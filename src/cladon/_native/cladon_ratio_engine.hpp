@@ -253,12 +253,15 @@ template<int S> struct RatioEngine {
             for (int e = 0; e < E; ++e) { tu[e] = t.edges[e].u; tv[e] = t.edges[e].v; }
         }
         for (int i = 0; i < S; ++i) {
+            double ui_sum = 0.0;
             for (int j = 0; j < S; ++j) {
                 U[i * L + j] = (float)m.eig.U[i * S + j];
                 Ui[i * L + j] = (float)m.eig.Uinv[i * S + j];
                 Q[i * L + j] = (float)m.Q[i * S + j];
+                ui_sum += m.eig.Uinv[i * S + j];
             }
-            U[i * L + S] = Ui[i * L + S] = Q[i * L + S] = 0.0f;
+            U[i * L + S] = Q[i * L + S] = 0.0f;
+            Ui[i * L + S] = (float)ui_sum;
         }
         for (int s = 0; s < S; ++s) { pi[s] = (float)m.pi[s]; exit[s] = (float)(-m.pi[s] * m.Q[s * S + s]); }
         min_lam = 0.0f;
@@ -324,6 +327,38 @@ template<int S> struct RatioEngine {
             for (int b = 0; b < B; ++b) for (int h = 0; h < H; ++h) y[(i + b) * H + h] = s[b][h];
         }
     }
+    CLADON_INLINE void multiply2(
+        F* __restrict y1, F* __restrict y2,
+        const float* __restrict A,
+        const F* __restrict x1, const F* __restrict x2
+    ) {
+        constexpr int B = (S == 20) ? 5 : 4;
+        for (int i = 0; i < S; i += B) {
+            F s1[B][H], s2[B][H];
+            for (int b = 0; b < B; ++b) {
+                const float c0 = A[(i + b) * L];
+                for (int h = 0; h < H; ++h) {
+                    s1[b][h] = c0 * x1[h];
+                    s2[b][h] = c0 * x2[h];
+                }
+            }
+            for (int j = 1; j < S; ++j) {
+                const F a0 = x1[j * H], a1 = x1[j * H + 1];
+                const F b0 = x2[j * H], b1 = x2[j * H + 1];
+                for (int b = 0; b < B; ++b) {
+                    const float c = A[(i + b) * L + j];
+                    s1[b][0] += c * a0; s1[b][1] += c * a1;
+                    s2[b][0] += c * b0; s2[b][1] += c * b1;
+                }
+            }
+            for (int b = 0; b < B; ++b) {
+                for (int h = 0; h < H; ++h) {
+                    y1[(i + b) * H + h] = s1[b][h];
+                    y2[(i + b) * H + h] = s2[b][h];
+                }
+            }
+        }
+    }
     CLADON_INLINE void times(F* y, const F* a, const F* b) { for (int s = 0; s < S * H; ++s) y[s] = a[s] * b[s]; }
     CLADON_INLINE void dot(F* s, const F* a, const F* b, const float* w) {
         for (int h = 0; h < H; ++h) s[h] = w[0] * a[h] * b[h];
@@ -383,6 +418,21 @@ template<int S> struct RatioEngine {
         else times(tmp, a[q.g.child[d][0]].f, a[q.g.child[d][1]].f);
         return tmp;
     }
+    CLADON_INLINE void near_end_norm_hat(const RatioEngine& q, const Message* a, int d, F* raw, F* rk, F* hat, int start) {
+        const int v = q.g.src[d];
+        if (v < q.g.n) {
+            int32_t st[W];
+            states(q, v, start, st);
+            float* o = reinterpret_cast<float*>(raw);
+            for (int s = 0; s < S; ++s) for (int j = 0; j < W; ++j) o[s * W + j] = (st[j] == s || st[j] == S) ? 1.0f : 0.0f;
+            for (int h = 0; h < H; ++h) rk[h] = F{} + 1.0f;
+            pick(hat, q.Ui.data(), st);
+        } else {
+            times(raw, a[q.g.child[d][0]].f, a[q.g.child[d][1]].f);
+            normalize(raw, rk);
+            multiply(hat, q.Ui.data(), raw);
+        }
+    }
     // exp(lambda_k t) and expm1(lambda_k t) for all eigenvalues: 2^n times a degree-six polynomial on [-ln 2 / 2, ln 2 / 2].
     CLADON_INLINE void decay(const RatioEngine& q, float t, F* e, F* less) {
         for (int k = 0; k < SV; ++k) {
@@ -428,11 +478,11 @@ template<int S> struct RatioEngine {
         }
         if (dy) for (int i = 0; i < S * W; ++i) dy[i] = r * (q1[i] + rt * q2[i]);
     }
-    // y = exp(Q r t) raw, and its derivative in t: Taylor-2 directly from q.Q at |r*t*min_lam| <= 0.02,
-    // and expm1 spectral evaluation otherwise.
+    // y = exp(Q r t) raw, and its derivative in t: Taylor-2 directly from q.Q within the derived binary32
+    // 3rd-order Lagrange remainder bound cbrt(6 * eps_f32), and expm1 spectral evaluation otherwise.
     CLADON_INLINE void flow(const RatioEngine& q, float r, float t, const F* raw, const F* hat, F* y, F* dy) {
         const float rt = r * t;
-        if (std::fabs(rt * q.min_lam) <= 0.02f) {
+        if (std::fabs(rt * q.min_lam) <= std::cbrt(6.0f * std::numeric_limits<float>::epsilon())) {
             flow_taylor(q.Q.data(), r, t, reinterpret_cast<const float*>(raw), reinterpret_cast<float*>(y), dy ? reinterpret_cast<float*>(dy) : nullptr);
             return;
         }
@@ -440,11 +490,14 @@ template<int S> struct RatioEngine {
         decay(q, rt, e, less);
         const float *p = reinterpret_cast<const float*>(e), *l = reinterpret_cast<const float*>(q.lam), *m = reinterpret_cast<const float*>(less);
         for (int s = 0; s < S; ++s) for (int h = 0; h < H; ++h) u[s * H + h] = m[s] * hat[s * H + h];
-        multiply(v, q.U.data(), u);
-        for (int i = 0; i < S * H; ++i) { const F w = raw[i] + v[i]; y[i] = w > F{} ? w : F{}; }
-        if (!dy) return;
+        if (!dy) {
+            multiply(v, q.U.data(), u);
+            for (int i = 0; i < S * H; ++i) { const F w = raw[i] + v[i]; y[i] = w > F{} ? w : F{}; }
+            return;
+        }
         for (int s = 0; s < S; ++s) for (int h = 0; h < H; ++h) du[s * H + h] = (r * l[s] * p[s]) * hat[s * H + h];
-        multiply(dy, q.U.data(), du);
+        multiply2(v, dy, q.U.data(), u, du);
+        for (int i = 0; i < S * H; ++i) { const F w = raw[i] + v[i]; y[i] = w > F{} ? w : F{}; }
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -604,9 +657,7 @@ template<int S> struct RatioEngine {
             const Move& c = q.move[p.move[k]];
             const auto* st = q.steps.data() + c.path;
             if (c.d != last) {
-                near_end(q, a, c.d, raw_d, start);
-                normalize(raw_d, rd_k);
-                multiply(hat_d, q.Ui.data(), raw_d);
+                near_end_norm_hat(q, a, c.d, raw_d, rd_k, hat_d, start);
                 dot_pi(d_marg, raw_d, q.pi);
                 last = c.d; last_t = -1.0f;
             }
@@ -655,9 +706,7 @@ template<int S> struct RatioEngine {
             multiply(hat, q.Ui.data(), here);
             flow(q, rate, c.t[1], here, hat, arm1, d_arm1);
             F kz[H]{};
-            near_end(q, a, c.z, tmp, start);
-            normalize(tmp, kz);
-            multiply(hat, q.Ui.data(), tmp);
+            near_end_norm_hat(q, a, c.z, tmp, kz, hat, start);
             flow(q, rate, c.t[2], tmp, hat, arm2, d_arm2);
             Sites<3>& o = w.moves.get()[k];
             for (int h = 0; h < H; ++h) {
@@ -693,9 +742,7 @@ template<int S> struct RatioEngine {
             const int corner[4] = {x[0], x[1], y[0], y[1]};
             if (c.e != last) {
                 for (int i = 0; i < 4; ++i) {
-                    near_end(q, a, corner[i], raws[i], start);
-                    normalize(raws[i], rk[i]);
-                    multiply(hat[i], q.Ui.data(), raws[i]);
+                    near_end_norm_hat(q, a, corner[i], raws[i], rk[i], hat[i], start);
                 }
                 F whole[H];
                 times(tmp, a[y[0]].f, a[y[1]].f);
@@ -861,7 +908,8 @@ template<int S> struct RatioEngine {
             for (size_t k = 0; k < edges.size(); ++k) {
                 const int d = 2 * edges[k];
                 const F *near = near_end(q, a, d, tmp[0], start), *far = near_end(q, a, d ^ 1, tmp[1], start);
-                multiply(y, q.Q.data(), near);
+                if (q.g.src[d] < q.g.n) { int32_t st_n[W]; states(q, q.g.src[d], start, st_n); pick(y, q.Q.data(), st_n); }
+                else multiply(y, q.Q.data(), near);
                 dot(whole, a[d].f, far, q.pi);
                 dot(value, near, far, q.pi);
                 dot(slope, y, far, q.pi);
