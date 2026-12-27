@@ -381,15 +381,15 @@ static inline void eba_standardize_weighted_inplace(float* M, int M1, int M2, co
     std::vector<double> csum(M2, 0.0), csq(M2, 0.0);
     std::vector<float> rmu(M1), rinv(M1), cmu(M2), cinv(M2);
     double swa = 0.0, swb = 0.0;
-    if (wa) { for (int i = 0; i < M1; ++i) swa += wa[i]; } else swa = (double)M1;
-    if (wb) { for (int j = 0; j < M2; ++j) swb += wb[j]; } else swb = (double)M2;
+    if (wa) { for (int i = 0; i < M1; ++i) swa += std::max(wa[i], 1e-6); } else swa = (double)M1;
+    if (wb) { for (int j = 0; j < M2; ++j) swb += std::max(wb[j], 1e-6); } else swb = (double)M2;
     for (int i = 0; i < M1; ++i) {
         const float* row = M + (size_t)i * M2;
-        const double wi = wa ? wa[i] : 1.0;
+        const double wi = wa ? std::max(wa[i], 1e-6) : 1.0;
         double rs = 0.0, r2 = 0.0;
         for (int j = 0; j < M2; ++j) {
             const double v = (double)row[j];
-            const double wj = wb ? wb[j] : 1.0;
+            const double wj = wb ? std::max(wb[j], 1e-6) : 1.0;
             rs += wj * v; r2 += wj * v * v;
             csum[j] += wi * v; csq[j] += wi * v * v;
         }
@@ -405,7 +405,9 @@ static inline void eba_standardize_weighted_inplace(float* M, int M1, int M2, co
     for (int i = 0; i < M1; ++i) {
         float* row = M + (size_t)i * M2;
         const float rm = rmu[i], ri = rinv[i];
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 0; j < M2; ++j) {
             float c = row[j];
             row[j] = 0.5f * ((c - rm) * ri + (c - cmu[j]) * cinv[j]);
@@ -421,7 +423,7 @@ static inline float compute_shannon_diag3_evt_weight(const float* Z, int M1, int
     const double inv_d1 = 1.0 / (double)std::max(1, d1), inv_d2 = 1.0 / (double)std::max(1, d2);
     const float tau_r = std::sqrt(2.0f * std::log((float)std::max(2, d2)));
     const float tau_c = std::sqrt(2.0f * std::log((float)std::max(2, d1)));
-    const float inv_rt3 = 0.5773502691896258f; // 1 / sqrt(3)
+    const float inv_rt3 = 0.5773502691896258f;
     std::vector<float> cmx(d2, -1e30f);
     double sum_er = 0.0;
     for (int i = 0; i < d1; ++i) {
@@ -455,14 +457,69 @@ static inline float compute_shannon_diag3_evt_weight(const float* Z, int M1, int
 static inline float sym_jacobi_sinkhorn1_eba(float* M, int M1, int M2, const double* wa = nullptr, const double* wb = nullptr) {
     if (M1 <= 0 || M2 <= 0) return 0.0f;
     eba_standardize_weighted_inplace(M, M1, M2, wa, wb);
-    const int M_max = std::max({1, M1, M2});
-    const float log_mmax = std::log((float)M_max);
-    const int row_slack = std::max(0, M1 - M2);
-    const int col_slack = std::max(0, M2 - M1);
-    const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
-    const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
-    std::vector<float> rmax_v(M1, (row_slack > 0) ? log_rslack : -1e30f);
-    std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
+    if (!wa && !wb) {
+        const int M_max = std::max({1, M1, M2});
+        const float log_mmax = std::log((float)M_max);
+        const int row_slack = std::max(0, M1 - M2);
+        const int col_slack = std::max(0, M2 - M1);
+        const float log_rslack = (row_slack > 0) ? std::log((float)row_slack) : -1e30f;
+        const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
+        std::vector<float> rmax_v(M1, (row_slack > 0) ? log_rslack : -1e30f);
+        std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
+        for (int i = 0; i < M1; ++i) {
+            const float* row = M + (size_t)i * M2;
+            float rmx = rmax_v[i];
+            for (int j = 0; j < M2; ++j) {
+                float v = row[j];
+                if (v > rmx) rmx = v;
+                if (v > cmax_v[j]) cmax_v[j] = v;
+            }
+            rmax_v[i] = rmx;
+        }
+        std::vector<float> alpha(M1), beta(M2);
+        std::vector<double> col_acc(M2, 0.0);
+        if (col_slack > 0) {
+            for (int j = 0; j < M2; ++j) col_acc[j] = (double)std::exp(log_cslack - cmax_v[j]);
+        }
+        for (int i = 0; i < M1; ++i) {
+            const float* row = M + (size_t)i * M2;
+            const float rmx = rmax_v[i];
+            double racc = (row_slack > 0) ? (double)std::exp(log_rslack - rmx) : 0.0;
+            const float* cm = cmax_v.data();
+            double* ca = col_acc.data();
+            for (int j = 0; j < M2; ++j) {
+                racc += (double)std::exp(row[j] - rmx);
+                ca[j] += (double)std::exp(row[j] - cm[j]);
+            }
+            alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
+        }
+        for (int j = 0; j < M2; ++j) {
+            beta[j] = 0.5f * (cmax_v[j] + (float)std::log(std::max(col_acc[j], 1e-30)) - log_mmax);
+        }
+        for (int i = 0; i < M1; ++i) {
+            float* row = M + (size_t)i * M2;
+            const float ai = alpha[i];
+            const float* bp = beta.data();
+#ifdef _OPENMP
+            #pragma omp simd
+#endif
+            for (int j = 0; j < M2; ++j) row[j] -= (ai + bp[j]);
+        }
+        eba_standardize_weighted_inplace(M, M1, M2, nullptr, nullptr);
+        return compute_shannon_diag3_evt_weight(M, M1, M2);
+    }
+
+    double W1 = 0.0, W2 = 0.0;
+    if (wa) { for (int i = 0; i < M1; ++i) W1 += std::max(wa[i], 1e-6); } else W1 = (double)M1;
+    if (wb) { for (int j = 0; j < M2; ++j) W2 += std::max(wb[j], 1e-6); } else W2 = (double)M2;
+    const double M_eff = std::max({1.0, W1, W2});
+    const float log_mmax = (float)std::log(M_eff);
+    const double row_slack = std::max(0.0, W1 - W2);
+    const double col_slack = std::max(0.0, W2 - W1);
+    const float log_rslack = (row_slack > 1e-9) ? (float)std::log(row_slack) : -1e30f;
+    const float log_cslack = (col_slack > 1e-9) ? (float)std::log(col_slack) : -1e30f;
+    std::vector<float> rmax_v(M1, (row_slack > 1e-9) ? log_rslack : -1e30f);
+    std::vector<float> cmax_v(M2, (col_slack > 1e-9) ? log_cslack : -1e30f);
     for (int i = 0; i < M1; ++i) {
         const float* row = M + (size_t)i * M2;
         float rmx = rmax_v[i];
@@ -475,18 +532,18 @@ static inline float sym_jacobi_sinkhorn1_eba(float* M, int M1, int M2, const dou
     }
     std::vector<float> alpha(M1), beta(M2);
     std::vector<double> col_acc(M2, 0.0);
-    if (col_slack > 0) {
-        for (int j = 0; j < M2; ++j) col_acc[j] = (double)std::exp(log_cslack - cmax_v[j]);
+    if (col_slack > 1e-9) {
+        for (int j = 0; j < M2; ++j) col_acc[j] = std::exp((double)log_cslack - (double)cmax_v[j]);
     }
     for (int i = 0; i < M1; ++i) {
         const float* row = M + (size_t)i * M2;
         const float rmx = rmax_v[i];
-        double racc = (row_slack > 0) ? (double)std::exp(log_rslack - rmx) : 0.0;
-        const float* cm = cmax_v.data();
-        double* ca = col_acc.data();
+        const double wi = wa ? std::max(wa[i], 1e-6) : 1.0;
+        double racc = (row_slack > 1e-9) ? std::exp((double)log_rslack - (double)rmx) : 0.0;
         for (int j = 0; j < M2; ++j) {
-            racc += (double)std::exp(row[j] - rmx);
-            ca[j] += (double)std::exp(row[j] - cm[j]);
+            const double wj = wb ? std::max(wb[j], 1e-6) : 1.0;
+            racc += wj * std::exp((double)row[j] - (double)rmx);
+            col_acc[j] += wi * std::exp((double)row[j] - (double)cmax_v[j]);
         }
         alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
     }
@@ -497,13 +554,14 @@ static inline float sym_jacobi_sinkhorn1_eba(float* M, int M1, int M2, const dou
         float* row = M + (size_t)i * M2;
         const float ai = alpha[i];
         const float* bp = beta.data();
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 0; j < M2; ++j) row[j] -= (ai + bp[j]);
     }
     eba_standardize_weighted_inplace(M, M1, M2, wa, wb);
     return compute_shannon_diag3_evt_weight(M, M1, M2);
 }
-
 
 struct StridedJacobiSinkhornEBA {
     static constexpr int TILE_R = 64;
@@ -560,10 +618,14 @@ struct StridedJacobiSinkhornEBA {
             }
         } else {
             std::vector<std::vector<double>> t_cs(n_tiles, std::vector<double>(M2, 0.0)), t_cq(n_tiles, std::vector<double>(M2, 0.0));
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 std::vector<float> tile((size_t)TILE_R * M2);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int ti = 0; ti < n_tiles; ++ti) {
                     const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
                     msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
@@ -600,11 +662,15 @@ struct StridedJacobiSinkhornEBA {
         const float log_cslack = (col_slack > 0) ? std::log((float)col_slack) : -1e30f;
         std::vector<float> cmax_v(M2, (col_slack > 0) ? log_cslack : -1e30f);
 
+#ifdef _OPENMP
         #pragma omp parallel if (par_t)
+#endif
         {
             std::vector<float> tile((size_t)TILE_R * M2);
             std::vector<float> l_cm(M2, (col_slack > 0) ? log_cslack : -1e30f);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (int ti = 0; ti < n_tiles; ++ti) {
                 const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
                 msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
@@ -624,7 +690,9 @@ struct StridedJacobiSinkhornEBA {
                     alpha[i] = 0.5f * (rmx + (float)std::log(std::max(racc, 1e-30)) - log_mmax);
                 }
             }
+#ifdef _OPENMP
             #pragma omp critical
+#endif
             {
                 for (int j = 0; j < M2; ++j) if (l_cm[j] > cmax_v[j]) cmax_v[j] = l_cm[j];
             }
@@ -649,10 +717,14 @@ struct StridedJacobiSinkhornEBA {
             }
         } else {
             std::vector<std::vector<double>> t_ca(n_tiles, std::vector<double>(M2, 0.0));
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 std::vector<float> tile((size_t)TILE_R * M2);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int ti = 0; ti < n_tiles; ++ti) {
                     const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
                     msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
@@ -701,10 +773,14 @@ struct StridedJacobiSinkhornEBA {
             }
         } else {
             std::vector<std::vector<double>> t_cs(n_tiles, std::vector<double>(M2, 0.0)), t_cq(n_tiles, std::vector<double>(M2, 0.0));
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 std::vector<float> tile((size_t)TILE_R * M2);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int ti = 0; ti < n_tiles; ++ti) {
                     const int i0 = ti * TILE_R, bh = std::min(TILE_R, M1 - i0);
                     msa_gemm_nt(E1 + (size_t)i0 * D, E2, tile.data(), bh, M2, D);
@@ -747,11 +823,15 @@ struct StridedJacobiSinkhornEBA {
         std::vector<float> cmx(d2, -1e30f);
         std::vector<float> row_rmx(d1, -1e30f);
         const int n_dtiles = (d1 + TILE_R - 1) / TILE_R;
+#ifdef _OPENMP
         #pragma omp parallel if (par_t)
+#endif
         {
             std::vector<float> tile((size_t)(TILE_R + 2) * M2);
             std::vector<float> l_cmx(d2, -1e30f);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (int ti = 0; ti < n_dtiles; ++ti) {
                 const int i0 = ti * TILE_R, rows_d1 = std::min(TILE_R, d1 - i0);
                 const int gemm_rows = use_d3 ? (rows_d1 + 2) : rows_d1;
@@ -788,7 +868,9 @@ struct StridedJacobiSinkhornEBA {
                     row_rmx[i0 + r] = rmx;
                 }
             }
+#ifdef _OPENMP
             #pragma omp critical
+#endif
             {
                 for (int j = 0; j < d2; ++j) if (l_cmx[j] > cmx[j]) cmx[j] = l_cmx[j];
             }
@@ -1233,7 +1315,9 @@ static void compute_multichannel_scores_banded(
         const bool par_b = false;
         #endif
         (void)par_b;
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (par_b)
+#endif
         for (int i = 0; i < L1; ++i) {
             float* srow = out.vals.data() + out.row_off[i];
             int lo = out.jlo[i], hi = out.jhi[i];
@@ -1262,7 +1346,9 @@ static void compute_multichannel_scores_banded(
             const bool par_b = false;
             #endif
             (void)par_b;
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (par_b)
+#endif
             for (int i = 0; i < L1; ++i) {
                 float* srow = out.vals.data() + out.row_off[i];
                 int lo = out.jlo[i], hi = out.jhi[i];
@@ -1282,7 +1368,9 @@ static void compute_multichannel_scores_banded(
             const float* q3i = q3_1 + (size_t)i * 20;
             const float* vj = V3.data() + (size_t)j * 20;
             float d = 0.0f;
+#ifdef _OPENMP
             #pragma omp simd reduction(+:d)
+#endif
             for (int s = 0; s < 20; ++s) d += q3i[s] * vj[s];
             sc += w_3di * std::log(std::max(d, 1e-12f));
         }
@@ -1292,7 +1380,9 @@ static void compute_multichannel_scores_banded(
             const float* qpi = qp_1 + (size_t)i * 20;
             const float* vj = Vp.data() + (size_t)j * 20;
             float d = 0.0f;
+#ifdef _OPENMP
             #pragma omp simd reduction(+:d)
+#endif
             for (int a = 0; a < 20; ++a) d += qpi[a] * vj[a];
             sc += w_pssm * std::log(std::max(d, 1e-12f));
         }
@@ -1324,7 +1414,9 @@ static void compute_multichannel_scores_banded(
         }
         if (use_shared_pssm) {
             float* __restrict ov = out.vals.data(); const float* __restrict spv = shared->s_pssm.data();
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (size_t k = 0; k < TOT; ++k) ov[k] += w_pssm * spv[k];
         } else if (!Vp.empty()) {
             static thread_local std::vector<float> tmp_gp;
@@ -1755,7 +1847,9 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
         const double sig_i = (double)smax_f;
         const double inv_em = std::exp(-sig_i);
         double* __restrict emr = ws.em_row.data();
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 0; j < L2; ++j) emr[j] = std::exp((double)srow[j] - sig_i);
 
         const double* __restrict pm  = ws.rM_p.data();
@@ -1775,7 +1869,9 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
 
         const double d1_ie = p_d1 * inv_em, e1_ie = p_e1 * inv_em;
         const double d2_ie = p_d2 * inv_em, e2_ie = p_e2 * inv_em;
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 1; j <= L2; ++j) {
             const double dsum = p_mm * pm[j - 1] + p_1m * (pi1[j - 1] + pd1[j - 1]) + p_2m * (pi2[j - 1] + pd2[j - 1]);
             cm[j]  = emr[j - 1] * dsum;
@@ -1802,7 +1898,9 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
         if (rmx > 0.0) {
             const double inv_r = 1.0 / rmx;
             phi_i += std::log(rmx);
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j <= L2; ++j) {
                 cm[j] *= inv_r; ci1[j] *= inv_r; cd1[j] *= inv_r; ci2[j] *= inv_r; cd2[j] *= inv_r;
             }
@@ -1816,14 +1914,18 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
         }
         const size_t rc = (size_t)i * W;
         float* __restrict fm_dst = ws.fM.data() + rc;
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 0; j < W; ++j) fm_dst[j] = (float)cm[j];
         if (need_em) {
             float* __restrict fi1_dst = ws.fI1.data() + rc;
             float* __restrict fd1_dst = ws.fD1.data() + rc;
             float* __restrict fi2_dst = ws.fI2.data() + rc;
             float* __restrict fd2_dst = ws.fD2.data() + rc;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j < W; ++j) {
                 fi1_dst[j] = (float)ci1[j]; fd1_dst[j] = (float)cd1[j];
                 fi2_dst[j] = (float)ci2[j]; fd2_dst[j] = (float)cd2[j];
@@ -1906,7 +2008,9 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
 
         const double d1_ie = p_d1 * inv_em, e1_ie = p_e1 * inv_em;
         const double d2_ie = p_d2 * inv_em, e2_ie = p_e2 * inv_em;
+#ifdef _OPENMP
         #pragma omp simd
+#endif
         for (int j = 1; j < L2; ++j) {
             const double md = std::exp((double)s_nxt[j] - sig_n) * bMn[j + 1];
             mdb[j]  = md;
@@ -1967,7 +2071,9 @@ static inline __attribute__((always_inline)) SparsePost run_biaffine_pair_hmm_fl
         if (bmx > 0.0) {
             const double inv_b = 1.0 / bmx;
             psi_cur += std::log(bmx);
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 1; j <= L2; ++j) {
                 bMc[j] *= inv_b; bI1c[j] *= inv_b; bD1c[j] *= inv_b; bI2c[j] *= inv_b; bD2c[j] *= inv_b;
             }
@@ -2125,517 +2231,6 @@ static SparsePost run_adaptive_pair_hmm(
         *out_preka_logz = sp.logZ;
     }
     return sp;
-}
-
-static SparsePost transpose_sparse(const SparsePost& A) {
-    SparsePost T;
-    T.L1 = A.L2; T.L2 = A.L1;
-    T.logZ = A.logZ; T.mean_max_p = A.mean_max_p;
-    T.exp_score_per_res = A.exp_score_per_res;
-    T.row_ptr.assign(T.L1 + 1, 0);
-    for (int c : A.col_idx) T.row_ptr[c + 1]++;
-    for (int r = 0; r < T.L1; ++r) T.row_ptr[r + 1] += T.row_ptr[r];
-    T.col_idx.resize(A.col_idx.size());
-    T.vals.resize(A.vals.size());
-    std::vector<int> cur = T.row_ptr;
-    for (int r = 0; r < A.L1; ++r) {
-        for (int p = A.row_ptr[r]; p < A.row_ptr[r + 1]; ++p) {
-            int c = A.col_idx[p];
-            int dst = cur[c]++;
-            T.col_idx[dst] = r;
-            T.vals[dst] = A.vals[p];
-        }
-    }
-    return T;
-}
-
-static void pava_monotone_unit_step(const double* target, const double* weight, double* phi_out, int L) {
-    if (L <= 0) return;
-    struct Block { double w_sum; double wy_sum; int start; int end; };
-    std::vector<Block> stk;
-    stk.reserve(L);
-    for (int i = 0; i < L; ++i) {
-        double w = std::max(weight[i], 1e-12);
-        double y = target[i] - (double)i;
-        stk.push_back({w, w * y, i, i});
-        while (stk.size() >= 2) {
-            auto& b2 = stk[stk.size() - 1];
-            auto& b1 = stk[stk.size() - 2];
-            if (b1.wy_sum / b1.w_sum > b2.wy_sum / b2.w_sum) {
-                b1.w_sum += b2.w_sum; b1.wy_sum += b2.wy_sum; b1.end = b2.end;
-                stk.pop_back();
-            } else break;
-        }
-    }
-    for (const auto& b : stk) {
-        double val = b.wy_sum / b.w_sum;
-        for (int i = b.start; i <= b.end; ++i) phi_out[i] = val + (double)i;
-    }
-}
-
-struct SeriationResult {
-    std::vector<std::vector<double>> phi;
-    double mad_residual = 1.0;
-    double rejected_weight_frac = 0.0;
-};
-
-static SeriationResult run_isotonic_seriation(
-    int N,
-    const std::vector<int>& lens,
-    const std::vector<std::pair<int,int>>& edges,
-    const std::vector<SparsePost>& posts,
-    const std::vector<float>& edge_weights
-) {
-    SeriationResult res;
-    res.phi.resize(N);
-    for (int u = 0; u < N; ++u) {
-        res.phi[u].resize(lens[u]);
-        double mid = 0.5 * std::max(0, lens[u] - 1);
-        for (int i = 0; i < lens[u]; ++i) res.phi[u][i] = (double)i - mid;
-    }
-    if (edges.empty()) return res;
-
-    struct ResEdge { int other_seq; int other_pos; float base_w; };
-    std::vector<std::vector<std::vector<ResEdge>>> adj(N);
-    for (int u = 0; u < N; ++u) adj[u].resize(lens[u]);
-
-    for (size_t e = 0; e < edges.size(); ++e) {
-        int u = edges[e].first, v = edges[e].second;
-        float we = edge_weights[e];
-        if (we <= 1e-4f || lens[u] <= 0 || lens[v] <= 0) continue;
-        const auto& P = posts[e];
-        for (int i = 0; i < P.L1; ++i) {
-            for (int p = P.row_ptr[i]; p < P.row_ptr[i + 1]; ++p) {
-                int j = P.col_idx[p];
-                float w = we * P.vals[p];
-                if (w > 1e-4f) {
-                    adj[u][i].push_back({v, j, w});
-                    adj[v][j].push_back({u, i, w});
-                }
-            }
-        }
-    }
-
-    auto compute_mad = [&]() -> double {
-        std::vector<double> rabs;
-        rabs.reserve(4096);
-        for (int u = 0; u < N; ++u) {
-            if (lens[u] <= 0) continue;
-            int step = std::max(1, lens[u] / 32);
-            for (int i = 0; i < lens[u]; i += step) {
-                double pu = res.phi[u][i];
-                for (const auto& ed : adj[u][i]) {
-                    if (ed.other_seq > u) rabs.push_back(std::fabs(pu - res.phi[ed.other_seq][ed.other_pos]));
-                }
-            }
-        }
-        if (rabs.empty()) return 1.0;
-        std::nth_element(rabs.begin(), rabs.begin() + rabs.size()/2, rabs.end());
-        return std::max(0.5, 1.4826 * rabs[rabs.size()/2]);
-    };
-
-    constexpr double EPS_TENSION = 1e-6;
-    constexpr double HUBER_C = 1.345;
-    constexpr double WELSCH_C = 2.9846;
-
-    std::vector<std::vector<double>> phi_new(N);
-    for (int u = 0; u < N; ++u) phi_new[u].resize(lens[u]);
-
-    double sigma_mad = 1.0;
-    for (int it = 0; it < 14; ++it) {
-        if (it >= 2) sigma_mad = compute_mad();
-        double delta_h = HUBER_C * sigma_mad;
-        double max_diff = 0.0;
-
-        #pragma omp parallel for schedule(dynamic) reduction(max:max_diff)
-        for (int u = 0; u < N; ++u) {
-            int L = lens[u];
-            if (L <= 0) continue;
-            std::vector<double> tgt(L, 0.0), wgt(L, 0.0);
-            for (int i = 0; i < L; ++i) {
-                double pu = res.phi[u][i];
-                double sw = EPS_TENSION, sy = EPS_TENSION * pu;
-                if (i > 0) { sw += EPS_TENSION; sy += EPS_TENSION * (res.phi[u][i - 1] + 1.0); }
-                if (i + 1 < L) { sw += EPS_TENSION; sy += EPS_TENSION * (res.phi[u][i + 1] - 1.0); }
-                for (const auto& ed : adj[u][i]) {
-                    double pv = res.phi[ed.other_seq][ed.other_pos];
-                    double r = std::fabs(pu - pv);
-                    double hw = (it < 2 || r <= delta_h) ? 1.0 : (delta_h / r);
-                    double w = (double)ed.base_w * hw;
-                    sw += w; sy += w * pv;
-                }
-                wgt[i] = sw; tgt[i] = sy / sw;
-            }
-            pava_monotone_unit_step(tgt.data(), wgt.data(), phi_new[u].data(), L);
-            for (int i = 0; i < L; ++i) {
-                double updated = 0.3 * res.phi[u][i] + 0.7 * phi_new[u][i];
-                double d = std::fabs(updated - res.phi[u][i]);
-                if (d > max_diff) max_diff = d;
-                phi_new[u][i] = updated;
-            }
-        }
-        double gsum = 0.0; size_t gcnt = 0;
-        for (int u = 0; u < N; ++u) {
-            for (int i = 1; i < lens[u]; ++i) {
-                if (phi_new[u][i] < phi_new[u][i - 1] + 1.0) phi_new[u][i] = phi_new[u][i - 1] + 1.0;
-            }
-            for (double v : phi_new[u]) gsum += v;
-            gcnt += lens[u];
-        }
-        double gmean = gsum / std::max<size_t>(1, gcnt);
-        for (int u = 0; u < N; ++u) {
-            for (int i = 0; i < lens[u]; ++i) res.phi[u][i] = phi_new[u][i] - gmean;
-        }
-        if (it >= 4 && max_diff < 0.05) break;
-    }
-
-    sigma_mad = compute_mad();
-    double inv_2c2s2 = 1.0 / (2.0 * WELSCH_C * WELSCH_C * sigma_mad * sigma_mad);
-    double tot_w = 0.0, rej_w = 0.0;
-    for (int it = 0; it < 2; ++it) {
-        tot_w = 0.0; rej_w = 0.0;
-        #pragma omp parallel for schedule(dynamic) reduction(+:tot_w,rej_w)
-        for (int u = 0; u < N; ++u) {
-            int L = lens[u];
-            if (L <= 0) continue;
-            std::vector<double> tgt(L, 0.0), wgt(L, 0.0);
-            for (int i = 0; i < L; ++i) {
-                double pu = res.phi[u][i];
-                double sw = EPS_TENSION, sy = EPS_TENSION * pu;
-                for (const auto& ed : adj[u][i]) {
-                    double pv = res.phi[ed.other_seq][ed.other_pos];
-                    double r = pu - pv;
-                    double mult = std::exp(-r * r * inv_2c2s2);
-                    if (it == 1 && ed.other_seq > u) {
-                        tot_w += ed.base_w;
-                        if (mult < 0.05) rej_w += ed.base_w;
-                    }
-                    double w = (double)ed.base_w * mult;
-                    sw += w; sy += w * pv;
-                }
-                wgt[i] = sw; tgt[i] = sy / sw;
-            }
-            pava_monotone_unit_step(tgt.data(), wgt.data(), phi_new[u].data(), L);
-        }
-        res.phi = phi_new;
-    }
-    res.mad_residual = sigma_mad;
-    res.rejected_weight_frac = (tot_w > 0.0) ? (rej_w / tot_w) : 0.0;
-    return res;
-}
-
-static std::vector<SparsePost> run_sparse_consistency(
-    int N,
-    const std::vector<std::pair<int,int>>& edges,
-    const std::vector<SparsePost>& posts,
-    const std::vector<float>& edge_weights,
-    float prune_eta = 1e-3f
-) {
-    int E = (int)edges.size();
-    std::vector<SparsePost> posts_T(E);
-    #pragma omp parallel for schedule(dynamic)
-    for (int e = 0; e < E; ++e) posts_T[e] = transpose_sparse(posts[e]);
-
-    struct AdjEntry { int nbr; int edge_id; bool reversed; float w; };
-    std::vector<std::vector<AdjEntry>> nbrs(N);
-    for (int e = 0; e < E; ++e) {
-        int u = edges[e].first, v = edges[e].second;
-        float w = edge_weights[e];
-        if (w <= 1e-4f || posts[e].L1 <= 0 || posts[e].L2 <= 0) continue;
-        nbrs[u].push_back({v, e, false, w});
-        nbrs[v].push_back({u, e, true,  w});
-    }
-    for (int u = 0; u < N; ++u) {
-        std::sort(nbrs[u].begin(), nbrs[u].end(), [](const AdjEntry& a, const AdjEntry& b){ return a.nbr < b.nbr; });
-    }
-
-    std::vector<SparsePost> out(E);
-    #pragma omp parallel for schedule(dynamic)
-    for (int e = 0; e < E; ++e) {
-        int u = edges[e].first, v = edges[e].second;
-        const auto& Puv = posts[e];
-        float w_direct = edge_weights[e];
-        if (w_direct <= 1e-4f || Puv.L1 <= 0 || Puv.L2 <= 0) { out[e] = Puv; continue; }
-
-        std::vector<std::tuple<int, const SparsePost*, const SparsePost*, float>> tris;
-        const auto& Nu = nbrs[u]; const auto& Nv = nbrs[v];
-        size_t pu = 0, pv = 0;
-        while (pu < Nu.size() && pv < Nv.size()) {
-            if (Nu[pu].nbr == Nv[pv].nbr) {
-                int x = Nu[pu].nbr;
-                if (x != u && x != v) {
-                    const SparsePost* Pux = Nu[pu].reversed ? &posts_T[Nu[pu].edge_id] : &posts[Nu[pu].edge_id];
-                    const SparsePost* Pxv = Nv[pv].reversed ? &posts[Nv[pv].edge_id]   : &posts_T[Nv[pv].edge_id];
-                    tris.push_back({x, Pux, Pxv, std::sqrt(Nu[pu].w * Nv[pv].w)});
-                }
-                ++pu; ++pv;
-            } else if (Nu[pu].nbr < Nv[pv].nbr) ++pu;
-            else ++pv;
-        }
-        if (tris.empty()) { out[e] = Puv; continue; }
-
-        float w_self = 2.0f * w_direct;
-        float denom = w_self;
-        for (const auto& t : tris) denom += std::get<3>(t);
-        float inv_denom = 1.0f / denom;
-
-        SparsePost res;
-        res.L1 = Puv.L1; res.L2 = Puv.L2; res.logZ = Puv.logZ;
-        res.exp_score_per_res = Puv.exp_score_per_res;
-        res.row_ptr.resize(res.L1 + 1, 0);
-
-        res.col_idx.reserve((size_t)res.L1 * 8);
-        res.vals.reserve((size_t)res.L1 * 8);
-        static thread_local std::vector<float> acc_tl;
-        static thread_local std::vector<int> touched;
-        static thread_local std::vector<std::pair<int, float>> rowv;
-        if ((int)acc_tl.size() < res.L2) acc_tl.assign(res.L2, 0.0f);
-        float* __restrict acc = acc_tl.data();
-        const int L2_r = res.L2;
-        const bool use_dense_scan = (L2_r <= 2048); // L1-resident (<=8 KiB) dense clear vs O(nnz) sparse tracking on long genomes
-        double sum_mx = 0.0;
-
-        for (int i = 0; i < res.L1; ++i) {
-            const int p0_uv = Puv.row_ptr[i], p1_uv = Puv.row_ptr[i + 1];
-            const int* __restrict c_uv = Puv.col_idx.data();
-            const float* __restrict v_uv = Puv.vals.data();
-            rowv.clear();
-            float rtot = 0.0f, rmx = 0.0f;
-            if (use_dense_scan) {
-                for (int p = p0_uv; p < p1_uv; ++p) acc[c_uv[p]] += w_self * v_uv[p];
-                for (const auto& t : tris) {
-                    const SparsePost* Pux = std::get<1>(t);
-                    const SparsePost* Pxv = std::get<2>(t);
-                    const float wt = std::get<3>(t);
-                    const int* __restrict c_xv = Pxv->col_idx.data();
-                    const float* __restrict v_xv = Pxv->vals.data();
-                    for (int p1 = Pux->row_ptr[i]; p1 < Pux->row_ptr[i + 1]; ++p1) {
-                        const int k = Pux->col_idx[p1];
-                        const float v1 = wt * Pux->vals[p1];
-                        const int q0 = Pxv->row_ptr[k], q1 = Pxv->row_ptr[k + 1];
-                        for (int p2 = q0; p2 < q1; ++p2) acc[c_xv[p2]] += v1 * v_xv[p2];
-                    }
-                }
-                for (int j = 0; j < L2_r; ++j) {
-                    const float a_j = acc[j];
-                    if (a_j != 0.0f) {
-                        acc[j] = 0.0f;
-                        const float val = a_j * inv_denom;
-                        if (val >= 5e-4f) {
-                            rowv.push_back({j, val});
-                            rtot += val;
-                            if (val > rmx) rmx = val;
-                        }
-                    }
-                }
-            } else {
-                touched.clear();
-                for (int p = p0_uv; p < p1_uv; ++p) {
-                    const int j = c_uv[p];
-                    if (acc[j] == 0.0f) touched.push_back(j);
-                    acc[j] += w_self * v_uv[p];
-                }
-                for (const auto& t : tris) {
-                    const SparsePost* Pux = std::get<1>(t);
-                    const SparsePost* Pxv = std::get<2>(t);
-                    const float wt = std::get<3>(t);
-                    const int* __restrict c_xv = Pxv->col_idx.data();
-                    const float* __restrict v_xv = Pxv->vals.data();
-                    for (int p1 = Pux->row_ptr[i]; p1 < Pux->row_ptr[i + 1]; ++p1) {
-                        const int k = Pux->col_idx[p1];
-                        const float v1 = wt * Pux->vals[p1];
-                        const int q0 = Pxv->row_ptr[k], q1 = Pxv->row_ptr[k + 1];
-                        for (int p2 = q0; p2 < q1; ++p2) {
-                            const int j = c_xv[p2];
-                            if (acc[j] == 0.0f) touched.push_back(j);
-                            acc[j] += v1 * v_xv[p2];
-                        }
-                    }
-                }
-                std::sort(touched.begin(), touched.end());
-                for (int j : touched) {
-                    const float a_j = acc[j];
-                    acc[j] = 0.0f;
-                    const float val = a_j * inv_denom;
-                    if (val >= 5e-4f) {
-                        rowv.push_back({j, val});
-                        rtot += val;
-                        if (val > rmx) rmx = val;
-                    }
-                }
-            }
-            sum_mx += rmx;
-            if (rowv.size() > 16) {
-                std::sort(rowv.begin(), rowv.end(), [](const auto& a, const auto& b){ return a.second > b.second; });
-                float csum = 0.0f; size_t keep = 0;
-                float tgt = rtot * (1.0f - prune_eta);
-                while (keep < rowv.size() && (csum < tgt || keep < 4)) { csum += rowv[keep].second; ++keep; }
-                rowv.resize(keep);
-                std::sort(rowv.begin(), rowv.end(), [](const auto& a, const auto& b){ return a.first < b.first; });
-            }
-            for (const auto& kv : rowv) { res.col_idx.push_back(kv.first); res.vals.push_back(kv.second); }
-            res.row_ptr[i + 1] = (int)res.col_idx.size();
-        }
-        trim_tl_vec(acc_tl);
-        trim_tl_vec(touched);
-        res.mean_max_p = (res.L1 > 0) ? (float)(sum_mx / res.L1) : 0.0f;
-        out[e] = std::move(res);
-    }
-    return out;
-}
-
-struct MEAAlignResult {
-    std::vector<int> col_a;
-    std::vector<int> col_b;
-    double score = 0.0;
-    bool touched_band = false;
-};
-
-// Strictly banded O(M1 * W) MEA DP (never allocates dense 9*M1*M2 when banded!)
-// Reports `touched_band == true` whenever traceback hits an interior band boundary so caller can double width!
-static MEAAlignResult mea_dp_align_banded(
-    const BandedScores& C_band
-) {
-    MEAAlignResult out;
-    const int M1 = C_band.L1, M2 = C_band.L2;
-    if (M1 == 0 && M2 == 0) return out;
-    if (M1 == 0) {
-        out.col_a.assign(M2, -1); out.col_b.resize(M2);
-        std::iota(out.col_b.begin(), out.col_b.end(), 0);
-        return out;
-    }
-    if (M2 == 0) {
-        out.col_a.resize(M1); std::iota(out.col_a.begin(), out.col_a.end(), 0);
-        out.col_b.assign(M1, -1);
-        return out;
-    }
-
-    // Fast 2-row rolling DP + flat uint8 traceback for unbanded full matrices (99.9% of merges, 10x faster, 5x less RAM!)
-    if (C_band.is_full) {
-        const size_t W = (size_t)(M2 + 1);
-        static thread_local std::vector<uint8_t> tb;
-        static thread_local std::vector<float> p_dp, c_dp;
-        const size_t need_tb = (size_t)(M1 + 1) * W;
-        if (tb.size() < need_tb) tb.resize(need_tb);
-        tb[0] = 0;
-        for (int j = 1; j <= M2; ++j) tb[j] = 3;
-        p_dp.assign(W, 0.0f); c_dp.assign(W, 0.0f);
-        for (int i = 1; i <= M1; ++i) {
-            uint8_t* trow = tb.data() + (size_t)i * W;
-            trow[0] = 2;
-            c_dp[0] = 0.0f;
-            const float* __restrict crow = C_band.row_ptr(i - 1);
-            const float* __restrict pdp = p_dp.data();
-            float* __restrict cdp = c_dp.data();
-            float left = 0.0f;
-            for (int j = 1; j <= M2; ++j) {
-                float v_diag = pdp[j - 1] + crow[j - 1];
-                float v_up   = pdp[j];
-                float best = v_diag;
-                uint8_t dir = 1;
-                if (v_up > best) { best = v_up; dir = 2; }
-                if (left > best) { best = left; dir = 3; }
-                cdp[j] = best;
-                trow[j] = dir;
-                left = best;
-            }
-            std::swap(p_dp, c_dp);
-        }
-        out.score = (double)p_dp[M2];
-        out.col_a.reserve(M1 + M2);
-        out.col_b.reserve(M1 + M2);
-        int i = M1, j = M2;
-        while (i > 0 || j > 0) {
-            uint8_t d = tb[(size_t)i * W + (size_t)j];
-            if (d == 1 && i > 0 && j > 0) {
-                out.col_a.push_back(i - 1); out.col_b.push_back(j - 1); --i; --j;
-            } else if (d == 2 && i > 0) {
-                out.col_a.push_back(i - 1); out.col_b.push_back(-1); --i;
-            } else if (j > 0) {
-                out.col_a.push_back(-1); out.col_b.push_back(j - 1); --j;
-            } else {
-                out.col_a.push_back(i - 1); out.col_b.push_back(-1); --i;
-            }
-        }
-        std::reverse(out.col_a.begin(), out.col_a.end());
-        std::reverse(out.col_b.begin(), out.col_b.end());
-        trim_tl_vec(tb);
-        return out;
-    }
-
-    static constexpr float NEG_INF = -1e30f;
-    std::vector<int> r_lo(M1 + 1, 0), r_hi(M1 + 1, 0);
-    std::vector<size_t> off(M1 + 2, 0);
-    r_lo[0] = 0; r_hi[0] = std::min(M2, C_band.jhi[0] + 1);
-    off[1] = (size_t)(r_hi[0] - r_lo[0] + 1);
-    for (int i = 1; i <= M1; ++i) {
-        int lo1 = C_band.jlo[i - 1] + 1;
-        int hi1 = C_band.jhi[i - 1] + 1;
-        r_lo[i] = (lo1 == 1) ? 0 : lo1;
-        r_hi[i] = hi1;
-        off[i + 1] = off[i] + (size_t)(r_hi[i] - r_lo[i] + 1);
-    }
-
-    std::vector<float> dp(off[M1 + 1], NEG_INF);
-    std::vector<uint8_t> tb(off[M1 + 1], 0);
-
-    auto get_dp = [&](int i, int j) -> float {
-        if (j < r_lo[i] || j > r_hi[i]) return NEG_INF;
-        return dp[off[i] + (size_t)(j - r_lo[i])];
-    };
-    auto get_tb = [&](int i, int j) -> uint8_t {
-        if (j < r_lo[i] || j > r_hi[i]) return 0;
-        return tb[off[i] + (size_t)(j - r_lo[i])];
-    };
-
-    dp[0] = 0.0f;
-    for (int j = 1; j <= r_hi[0]; ++j) { dp[j] = 0.0f; tb[j] = 3; }
-
-    for (int i = 1; i <= M1; ++i) {
-        if (r_lo[i] == 0) {
-            dp[off[i]] = 0.0f;
-            tb[off[i]] = 2;
-        }
-        int lo1 = C_band.jlo[i - 1] + 1;
-        int hi1 = C_band.jhi[i - 1] + 1;
-        const float* crow = C_band.row_ptr(i - 1);
-        int c_base = C_band.jlo[i - 1];
-        for (int j = lo1; j <= hi1; ++j) {
-            float v_diag = get_dp(i - 1, j - 1) + crow[(j - 1) - c_base];
-            float v_up   = get_dp(i - 1, j);
-            float v_left = get_dp(i, j - 1);
-
-            float best = v_diag;
-            uint8_t dir = 1;
-            if (v_up > best) { best = v_up; dir = 2; }
-            if (v_left > best) { best = v_left; dir = 3; }
-            size_t idx = off[i] + (size_t)(j - r_lo[i]);
-            dp[idx] = best;
-            tb[idx] = dir;
-        }
-    }
-
-    out.score = (double)get_dp(M1, M2);
-    int i = M1, j = M2;
-    while (i > 0 || j > 0) {
-        if (i > 1 && i < M1) {
-            int lo1 = C_band.jlo[i - 1] + 1, hi1 = C_band.jhi[i - 1] + 1;
-            if ((j == lo1 && lo1 > 1) || (j == hi1 && hi1 < M2)) out.touched_band = true;
-        }
-        uint8_t d = get_tb(i, j);
-        if (d == 1 && i > 0 && j > 0) {
-            out.col_a.push_back(i - 1); out.col_b.push_back(j - 1); --i; --j;
-        } else if (d == 2 && i > 0) {
-            out.col_a.push_back(i - 1); out.col_b.push_back(-1); --i;
-        } else if (j > 0) {
-            out.col_a.push_back(-1); out.col_b.push_back(j - 1); --j;
-        } else {
-            out.col_a.push_back(i - 1); out.col_b.push_back(-1); --i;
-        }
-    }
-    std::reverse(out.col_a.begin(), out.col_a.end());
-    std::reverse(out.col_b.begin(), out.col_b.end());
-    return out;
 }
 
 } // namespace cladon

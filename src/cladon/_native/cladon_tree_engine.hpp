@@ -6,7 +6,7 @@
 // Sixteen site patterns form a block, and one rate category is processed at a time. A message is the likelihood of everything behind a
 // directed edge, seen from its far end and scaled by a power of two. At the present lengths the arms of a rearrangement are messages of the
 // tree itself: an interchange needs three matrix products beyond them, a regraft two and its way to the target. Derivatives are one product
-// with the rate matrix. Other lengths lie on a grid two percent apart, so that all candidates share their transition matrices. Only the rate
+// with the rate matrix. Candidate lengths are evaluated directly along continuous branch-length arms without grid discretization. Only the rate
 // categories that carry posterior mass at a block are visited.
 //
 // Everything reported is a ratio to the current tree or a posterior mean, for which single precision is ample; the log likelihood that is
@@ -205,7 +205,9 @@ template<int S> struct Exponentials {
         vector<int> todo;
         for (const At& a : want) if (!made[a.node]) { todo.push_back(a.node); made[a.node] = 1; }
         if (!todo.empty()) {
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (todo.size() * S > 100)
+#endif
             for (int k = 0; k < (int)todo.size(); ++k) make(todo[k]);
             ++version;
         }
@@ -361,7 +363,9 @@ template<int S> struct TreeEngine {
     void place_sites() {
         count.assign((size_t)blocks() * W, 0.0f);
         for (int c = 0; c < data.p; ++c) count[c] = (float)data.weight[site[c]];
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int b = 0; b < blocks(); ++b)
             for (int v = 0; v < data.n; ++v)
                 for (int j = 0; j < W && b * W + j < data.p; ++j) tips[((size_t)b * data.n + v) * W + j] = std::min<uint8_t>(data.obs[(size_t)v * data.p + site[b * W + j]], S);
@@ -493,10 +497,14 @@ template<int S> struct TreeEngine {
         }
         branch.resize((size_t)E * RATES);
         P.size((size_t)E * RATES * M);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (E > 1024)
+#endif
         for (int k = 0; k < E; ++k) { const double t = length[order[k] / 2], y = std::log2(t); for (int r = 0; r < RATES; ++r) branch[(size_t)r * E + k] = locate(t, y, r); }
         table.prepare(branch);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (E * S > 2000)
+#endif
         for (int k = 0; k < E * RATES; ++k) table.read(branch[k], 1.0f, P.get() + (size_t)k * M, nullptr);
         ++tree_ver;
     }
@@ -543,7 +551,9 @@ template<int S> struct TreeEngine {
         first.push_back(n);
         struct Batch { Array<Move> move; Array<array<int, 2>> steps; vector<int> of; };
         vector<Batch> batch(batches);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1) if (n > 256)
+#endif
         for (int c = 0; c < batches; ++c) {
             Array<array<int, 2>> way_to;
             vector<int> down, rank;
@@ -1192,7 +1202,9 @@ template<int S> struct TreeEngine {
         // Activity is read only from this evaluation, never from the candidate mask.
         if (nb >= 4 * nw || nw == 1 || nb > 128) {
             const int span = (nb + 127) / 128, tasks = (nb + span - 1) / span;
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 Arena& w = arena[worker()];
                 ready(w, held * RATES + 1);
@@ -1200,7 +1212,9 @@ template<int S> struct TreeEngine {
                 auto &s_sum = w.slope_sum, &j_sum = w.joint_sum;
                 s_sum.resize(slopes ? slopes->size() : 0);
                 j_sum.resize(joint ? joint->size() : 0);
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1) ordered
+#endif
                 for (int c = 0; c < tasks; ++c) {
                     std::fill(s_sum.begin(), s_sum.end(), 0.0);
                     std::fill(j_sum.begin(), j_sum.end(), 0.0);
@@ -1213,7 +1227,9 @@ template<int S> struct TreeEngine {
                             add(r, w, s_sum, &j_sum);
                         }
                     }
+#ifdef _OPENMP
                     #pragma omp ordered
+#endif
                     {
                         for (size_t k = 0; k < s_sum.size(); ++k) (*slopes)[k] += s_sum[k];
                         for (size_t k = 0; k < j_sum.size(); ++k) (*joint)[k] += j_sum[k];
@@ -1226,20 +1242,30 @@ template<int S> struct TreeEngine {
             vector<float> like((size_t)nb * RATES * W);
             vector<int32_t> shift((size_t)nb * RATES * W);
             vector<int> active(nb, 0);
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 Arena& w = arena[worker()];
                 ready(w, 0);
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1)
+#endif
                 for (int u = 0; u < nb * RATES; ++u) up(*this, w.in, wait + (size_t)u * held, u % RATES, u / RATES * W, like.data() + (size_t)u * W, shift.data() + (size_t)u * W);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int b = 0; b < nb; ++b) part[b] = combine(*this, b * W, like.data() + (size_t)b * RATES * W, shift.data() + (size_t)b * RATES * W, least, active[b]);
                 if (slopes) {
+#ifdef _OPENMP
                     #pragma omp for schedule(dynamic, 1) ordered
+#endif
                     for (int u = 0; u < nb * RATES; ++u) {
                         if ((active[u / RATES] >> (u % RATES)) & 1) {
                             down(*this, w, wait + (size_t)u * held, u % RATES, u / RATES * W, w.slope, w.joint);
+#ifdef _OPENMP
                             #pragma omp ordered
+#endif
                             add(u % RATES, w, *slopes, joint);
                         }
                     }
@@ -1317,16 +1343,22 @@ template<int S> struct TreeEngine {
             }
         };
         if (nb >= 4 * nw || nw == 1) {
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 Arena& w = arena[worker()];
                 w.bind_visit(msg_floats, ref_floats);
                 w.site.size(most + W);
                 w.sum.size(sum_at[np] + 1);
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1) ordered
+#endif
                 for (int b = 0; b < nb; ++b) {
                     block(b, w, w.sum.get());
+#ifdef _OPENMP
                     #pragma omp ordered
+#endif
                     if (sum_at[np]) for (int i = 0; i < np; ++i) add(i, w.sum.get() + sum_at[i]);
                 }
             }
@@ -1357,9 +1389,13 @@ template<int S> struct TreeEngine {
             arena[t].bind_visit(need_m ? msg_floats : 0, ref_floats);
             if (t < nw) arena[t].site.size(most + W);
         }
+#ifdef _OPENMP
         #pragma omp parallel
+#endif
         {
+#ifdef _OPENMP
             #pragma omp for schedule(static, 1)
+#endif
             for (int t = 0; t < nw; ++t) {
                 for (int b : mine[t]) block(b, arena[t], sums.get() + (size_t)b * sum_at[np]);
             }
@@ -1371,19 +1407,27 @@ template<int S> struct TreeEngine {
                     first.push_back((int)unit.size());
                     for (int r = 0; r < RATES; ++r) if (needs(rest[to], r)) unit.push_back({rest[to], r});
                 }
+#ifdef _OPENMP
                 #pragma omp for schedule(static, 1)
+#endif
                 for (int u = 0; u < (int)unit.size(); ++u) {
                     sweep(*this, arena[u].msg, unit[u][1], unit[u][0] * W);
                 }
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1)
+#endif
                 for (int j = 0; j < (int)(to - from) * np; ++j) {
                     const int k = j / np, i = j % np, b = rest[from + k];
                     for (int u = first[k]; u < first[k] + rates_of(b); ++u) one(i, b, unit[u][1], arena[u], w, w.site.get());
                     done(i, b, w.site.get(), sums.get() + (size_t)b * sum_at[np] + sum_at[i]);
                 }
             }
+#ifdef _OPENMP
             #pragma omp barrier
+#endif
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 1)
+#endif
             for (int i = 0; i < np; ++i) if (load[i].sums) for (int b = 0; b < nb; ++b) add(i, sums.get() + (size_t)b * sum_at[np] + sum_at[i]);
         }
     }
@@ -1411,7 +1455,9 @@ template<int S> struct TreeEngine {
         const size_t base = out.size();
         out.resize(base + cut.size() - 1);
         vector<vector<uint8_t>> part_nodes(out.size() - base);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic, 1) if (n > 256)
+#endif
         for (size_t c = base; c < out.size(); ++c) {
             Part& y = out[c];
             y.first = first;

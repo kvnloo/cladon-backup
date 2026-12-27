@@ -46,7 +46,7 @@ def test_plan7_row_shuffle_and_dna_rc_exact():
             s.insert(50, "ACGT")
         recs.append((f"d{k:03d}", "".join(s)))
     r1 = cl.align(recs, alphabet="dna", run_null_calibration=False)
-    assert r1.stats["scaling_path"] == "plan7_medoid_hmm"
+    assert r1.stats["scaling_path"] == "unified_recursive_msa"
     r2 = cl.align(list(reversed(recs)), alphabet="dna", run_null_calibration=False)
     assert _aligned_pairs(r1.names, r1.aligned_seqs) == _aligned_pairs(r2.names, r2.aligned_seqs)
     r3 = cl.align([(n, _revcomp(s)) for n, s in recs], alphabet="dna", run_null_calibration=False)
@@ -60,7 +60,7 @@ def test_plan7_structureless_compact_without_homology_veto():
     aa = np.array(list("ACDEFGHIKLMNPQRSTVWY"))
     recs = [(f"r{i:03d}", "".join(rng.choice(aa, 120))) for i in range(280)]
     r = cl.align(recs, alphabet="protein", run_null_calibration=True)
-    assert r.stats["scaling_path"] == "plan7_medoid_hmm"
+    assert r.stats["scaling_path"] == "unified_recursive_msa"
     assert r.homologous is False
     assert r.stats["homology_status"] == "no_homology_detected"
     assert r.stats["n_cols"] <= int(120 * 1.05)
@@ -86,7 +86,7 @@ def test_plan7_two_subfamily_extra_domain_preserved():
             d[md] = rng.choice(aa, int(md.sum()))
             recs.append((f"ext_{i:03d}", "".join(c) + "".join(d)))
     r = cl.align(recs, alphabet="protein", run_null_calibration=False)
-    assert r.stats["scaling_path"] == "plan7_medoid_hmm"
+    assert r.stats["scaling_path"] == "unified_recursive_msa"
     assert r.stats["n_cols"] <= 220
     assert all(s.replace("-", "") == dict(recs)[n] for n, s in zip(r.names, r.aligned_seqs))
 

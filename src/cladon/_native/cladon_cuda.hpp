@@ -391,7 +391,9 @@ template<int S> struct Device {
         std::vector<int> p_depth(parts.size(), 1);
         size_t max_site_pb = 1, max_ref_pb = 1, max_sum_pb = 1;
         int max_d_all = 1;
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (parts.size() > 4)
+#endif
         for (size_t i = 0; i < parts.size(); ++i) {
             pack_part(q, parts[i], p_hm[i], p_hmg[i], p_wbr[i], p_wside[i], p_hs[i], p_hsg[i], p_depth[i]);
         }
@@ -534,7 +536,9 @@ template<int S> struct Device {
         std::vector<int> p_depth(parts.size(), 1);
         size_t max_site_pb = 1;
         int max_d_all = 1;
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (parts.size() > 4)
+#endif
         for (size_t i = 0; i < parts.size(); ++i) {
             pack_part(q, parts[i], p_hm[i], p_hmg[i], p_wbr[i], p_wside[i], p_hs[i], p_hsg[i], p_depth[i]);
         }
@@ -631,7 +635,9 @@ template<int S> struct Device {
         const int nb = q.blocks(), E = q.g.E;
         // Build CuEdge array for all E edges in visiting order (0..E-1)
         std::vector<CuEdge> h_edges(E);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (E > 1024)
+#endif
         for (int i = 0; i < E; ++i) {
             const int d = q.order[i];
             const auto& pl = q.place[i];
@@ -675,7 +681,6 @@ template<int S> struct Device {
         // Exact CPU accumulation structure (matches TreeEngine::whole chunking bit-for-bit!)
         const bool chunked_acc = (nb >= 4 * nw || nw == 1 || nb > 128);
         const int acc_span = chunked_acc ? (nb + 127) / 128 : 1;
-        const int acc_tasks = chunked_acc ? (nb + acc_span - 1) / acc_span : nb;
         std::vector<double> cur_s_sum(slopes ? slopes->size() : 0, 0.0);
         std::vector<double> cur_j_sum(joint ? joint->size() : 0, 0.0);
         int cur_acc_task = 0;

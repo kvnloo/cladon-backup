@@ -34,15 +34,21 @@ struct CTMCEigen {
         for (int i = 0; i < SC; ++i) {
             const double* __restrict__ ui = U_p + i * SC;
             double* __restrict__ pi_row = P + i * SC;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j < SC; ++j) pi_row[j] = (i == j) ? 1.0 : 0.0;
             for (int k = 0; k < SC; ++k) {
                 const double c = ui[k] * ex[k];
                 const double* __restrict__ uik = Ui_p + k * SC;
+#ifdef _OPENMP
                 #pragma omp simd
+#endif
                 for (int j = 0; j < SC; ++j) pi_row[j] += c * uik[j];
             }
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j < SC; ++j) if (pi_row[j] < 1e-15) pi_row[j] = 1e-15;
         }
     }
@@ -80,14 +86,18 @@ struct CTMCEigen {
             double* __restrict__ r0 = P   + i * SC;
             double* __restrict__ r1 = dP  + i * SC;
             double* __restrict__ r2 = d2P + i * SC;
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j < SC; ++j) { r0[j] = 0.0; r1[j] = 0.0; r2[j] = 0.0; }
             for (int k = 0; k < SC; ++k) {
                 const double c0 = ui[k] * e0[k];
                 const double c1 = ui[k] * e1[k];
                 const double c2 = ui[k] * e2[k];
                 const double* __restrict__ uik = Ui_p + k * SC;
+#ifdef _OPENMP
                 #pragma omp simd
+#endif
                 for (int j = 0; j < SC; ++j) {
                     const double v = uik[j];
                     r0[j] += c0 * v;
@@ -95,7 +105,9 @@ struct CTMCEigen {
                     r2[j] += c2 * v;
                 }
             }
+#ifdef _OPENMP
             #pragma omp simd
+#endif
             for (int j = 0; j < SC; ++j) if (r0[j] < 1e-15) r0[j] = 1e-15;
         }
     }
@@ -562,7 +574,9 @@ static UnrootedTree build_fast_large_tree_rec(
 
     if (N <= 180) {
         std::vector<double> D((size_t)N * N, 0.0);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic) if (N >= 32)
+#endif
         for (int i = 0; i < N; ++i) {
             for (int j = i + 1; j < N; ++j) {
                 double d = jukes_dist(subset[i], subset[j]);
@@ -583,7 +597,9 @@ static UnrootedTree build_fast_large_tree_rec(
     in_seed[0] = 1;
     for (int k = 1; k < K; ++k) {
         int last = seeds.back();
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (N >= 256)
+#endif
         for (int i = 0; i < N; ++i) {
             if (in_seed[i]) continue;
             double d = jukes_dist(subset[i], subset[last]);
@@ -600,7 +616,9 @@ static UnrootedTree build_fast_large_tree_rec(
     K = (int)seeds.size();
     {
         int last = seeds.back();
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (N >= 256)
+#endif
         for (int i = 0; i < N; ++i) {
             if (in_seed[i]) continue;
             double d = jukes_dist(subset[i], subset[last]);
@@ -625,7 +643,9 @@ static UnrootedTree build_fast_large_tree_rec(
     }
 
     std::vector<double> Dk((size_t)K * K, 0.0);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic)
+#endif
     for (int i = 0; i < K; ++i) {
         for (int j = i + 1; j < K; ++j) {
             double d = jukes_dist(subset[seeds[i]], subset[seeds[j]]);
@@ -721,7 +741,9 @@ static UnrootedTree build_fast_large_tree(
             return -b_fac * std::log(1.0 - p / b_fac);
         };
         std::vector<double> D((size_t)N * N, 0.0);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(dynamic)
+#endif
         for (int i = 0; i < N; ++i) {
             for (int j = i + 1; j < N; ++j) {
                 double d = jukes_dist(i, j);
@@ -834,7 +856,9 @@ static void bme_refine_large_tree(
 
     const size_t PSZ = (size_t)P * S_dim;
     std::vector<uint8_t> leaf_st((size_t)N * P);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static)
+#endif
     for (int u = 0; u < N; ++u) {
         const uint8_t* src = aln + (size_t)u * M;
         uint8_t* dst = leaf_st.data() + (size_t)u * P;
@@ -1340,10 +1364,14 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
 #endif
 
         int best_e = 0; int64_t best_cost = (1LL << 60);
+#ifdef _OPENMP
         #pragma omp parallel if ((int64_t)curE * P > 32768)
+#endif
         {
             int loc_e = 0; int64_t loc_cost = (1LL << 60);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (int e = 0; e < curE; ++e) {
                 const uint32_t* mid = midpoint.data() + (size_t)e * P;
                 int64_t cost = 0;
@@ -1352,7 +1380,9 @@ static UnrootedTree build_fitch_mp_tree(int N, int M, int S_dim, const uint8_t* 
                 }
                 if (cost < loc_cost || (cost == loc_cost && e < loc_e)) { loc_cost = cost; loc_e = e; }
             }
+#ifdef _OPENMP
             #pragma omp critical
+#endif
             {
                 if (loc_cost < best_cost || (loc_cost == best_cost && loc_e < best_e)) { best_cost = loc_cost; best_e = loc_e; }
             }
@@ -1853,7 +1883,9 @@ struct PhyloMLEngine {
                     const double* lsc2 = sc2 ? (sc2 + (size_t)r * P) : nullptr;
                     double* lsc = sc + (size_t)r * P;
 
+#ifdef _OPENMP
                     #pragma omp parallel for schedule(static) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
+#endif
                     for (int p = 0; p < P; ++p) {
                         const double* m1 = (has_c20 && pat_struct_class[p] >= 0)
                             ? (P1_c20.data() + ((size_t)pat_struct_class[p] * R + r) * 400)
@@ -1877,14 +1909,18 @@ struct PhyloMLEngine {
                         } else if (u1_64) {
                             for (int i = 0; i < S; ++i) {
                                 const double* r1 = m1 + i * S; double a = 0.0;
+#ifdef _OPENMP
                                 #pragma omp simd reduction(+:a)
+#endif
                                 for (int j = 0; j < S; ++j) a += r1[j] * u1_64[j];
                                 b1[i] = a;
                             }
                         } else {
                             for (int i = 0; i < S; ++i) {
                                 const double* r1 = m1 + i * S; double a = 0.0;
+#ifdef _OPENMP
                                 #pragma omp simd reduction(+:a)
+#endif
                                 for (int j = 0; j < S; ++j) a += r1[j] * (double)u1_32[j];
                                 b1[i] = a;
                             }
@@ -1895,14 +1931,18 @@ struct PhyloMLEngine {
                         } else if (u2_64) {
                             for (int i = 0; i < S; ++i) {
                                 const double* r2 = m2 + i * S; double a = 0.0;
+#ifdef _OPENMP
                                 #pragma omp simd reduction(+:a)
+#endif
                                 for (int j = 0; j < S; ++j) a += r2[j] * u2_64[j];
                                 b2[i] = a;
                             }
                         } else {
                             for (int i = 0; i < S; ++i) {
                                 const double* r2 = m2 + i * S; double a = 0.0;
+#ifdef _OPENMP
                                 #pragma omp simd reduction(+:a)
+#endif
                                 for (int j = 0; j < S; ++j) a += r2[j] * (double)u2_32[j];
                                 b2[i] = a;
                             }
@@ -2033,7 +2073,9 @@ struct PhyloMLEngine {
         constexpr int BLK_P = 64;
         const int n_blks = (P + BLK_P - 1) / BLK_P;
         std::vector<double> blk_ll(n_blks, 0.0), blk_d1(need_deriv ? n_blks : 0, 0.0), blk_d2(need_deriv ? n_blks : 0, 0.0);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
+#endif
         for (int bi = 0; bi < n_blks; ++bi) {
             double b_ll = 0.0, b_d1 = 0.0, b_d2 = 0.0;
             int p_end = std::min(P, (bi + 1) * BLK_P);
@@ -2378,7 +2420,9 @@ struct PhyloMLEngine {
             const double* scv = leaf_v ? nullptr : clv_scale[dv].data();
             model.transition_P(t0 * cand_rates[rc], Pm.data());
 
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static) if (P >= 96) num_threads(std::min(8, omp_get_max_threads()))
+#endif
             for (int p = 0; p < P; ++p) {
                 double L0 = 0.0;
                 if (leaf_u) {
@@ -3136,7 +3180,9 @@ struct PhyloMLEngine {
             for (int l : large_q) { alias_prob[l] = 1.0; alias_idx[l] = l; }
             for (int s : small_q) { alias_prob[s] = 1.0; alias_idx[s] = s; }
         }
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (B_RELL >= 64)
+#endif
         for (int b = 0; b < B_RELL; ++b) {
             uint64_t rst = base_seed ^ ((uint64_t)(b + 1) * 0xbf58476d1ce4e5b9ULL);
             auto next_u64 = [&]() -> uint64_t {
@@ -3249,7 +3295,9 @@ struct PhyloMLEngine {
             int n_pass = 0;
             const float* ap_ptr = ap_v.data();
             const float* bp_ptr = bp_v.data();
+#ifdef _OPENMP
             #pragma omp parallel for reduction(+:n_pass) schedule(static) if (B_RELL * P >= 32768)
+#endif
             for (int b = 0; b < B_RELL; ++b) {
                 const float* wb = W_boot.data() + (size_t)b * (size_t)P;
                 double A = 0.0, B = 0.0;

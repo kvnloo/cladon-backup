@@ -188,7 +188,9 @@ struct Resampling {
                 laws.emplace_back(w, total);
                 total -= w;
             }
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 // The leading bits partition a turn into as many bins as
                 // the next power of two above the rule size. Resolve the
@@ -199,7 +201,9 @@ struct Resampling {
                 vector<Point> order(strata);
                 vector<uint64_t> turn(strata);
                 vector<size_t> begin(bins + 1);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int c = 0; c < count; ++c) {
                     const uint64_t a = alpha[first + start + c];
                     const uint64_t idx = (uint64_t)(first + start + c) + 1;
@@ -221,7 +225,9 @@ struct Resampling {
                     }
                 }
                 vector<double> masses;
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int b = 0; b < DRAWS; ++b) {
                     int n = remaining[b];
                     for (int c = 0; c < count; ++c) {
@@ -257,10 +263,14 @@ struct Resampling {
         for (int first = 0; first < patterns; first += window) {
             hold(first);
             const int size = std::min(window, patterns - first);
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 vector<float> pack((size_t)DEPTH * lanes);
+#ifdef _OPENMP
                 #pragma omp for schedule(static)
+#endif
                 for (int p = 0; p < panels; ++p) {
                     if (first == 0) for (int k = 0; k < rows; ++k) std::fill_n(y.get() + (size_t)k * WIDTH + p * lanes, lanes, 0.0f);
                     for (int c0 = 0; c0 < size; c0 += DEPTH) {
@@ -414,10 +424,14 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
 #else
             resampled.sum(x.get(), to - from, sum);
 #endif
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 vector<Votes> own(g.E);
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 16) nowait
+#endif
                 for (int s = 0; s < subtrees; ++s) {
                     array<float, DRAWS> top{};             // staying at home scores 0
                     auto at = [&](int k) { return sum.get() + (size_t)(k - from) * WIDTH; };
@@ -430,7 +444,9 @@ template<int S> void support_panel(TreeEngine<S>& engine, const Tree& t, double 
                         for (int i = 1; i <= c.len; ++i) own[engine.steps[c.path + i][0] / 2] |= away;
                     }
                 }
+#ifdef _OPENMP
                 #pragma omp critical
+#endif
                 for (int e = 0; e < g.E; ++e) lost[e] |= own[e];
             }
         }

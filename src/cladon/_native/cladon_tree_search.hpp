@@ -161,15 +161,21 @@ template<int S> struct TreeSearch {
         for (int i = 3; i < n; ++i) {
             const int x = order[i], count = 2 * i - 3, c = n + i - 2;
             typename Kernels::Place best{std::numeric_limits<int>::max(), 0};
+#ifdef _OPENMP
             #pragma omp parallel if ((size_t)count * width * S > 32768)
+#endif
             {
                 typename Kernels::Place own{std::numeric_limits<int>::max(), 0};
+#ifdef _OPENMP
                 #pragma omp for schedule(static) nowait
+#endif
                 for (int part = 0; part < count; part += 256) {
                     const auto p = Kernels::cheapest(mid.get(), leaf(x), part, std::min(count, part + 256), width);
                     if (p.cost < own.cost) own = p;
                 }
+#ifdef _OPENMP
                 #pragma omp critical
+#endif
                 if (own.cost < best.cost || (own.cost == best.cost && own.edge < best.edge)) best = own;
             }
             // edge e = (u, v) becomes (u, c); f = (c, v); h = (c, x)
@@ -220,10 +226,14 @@ template<int S> struct TreeSearch {
             const Graph g = fitch.g;
             fitch.survey();
             vector<Best> best(2 * g.E);
+#ifdef _OPENMP
             #pragma omp parallel
+#endif
             {
                 typename Kernels::Arena mem;
+#ifdef _OPENMP
                 #pragma omp for schedule(dynamic, 1)
+#endif
                 for (int d = 0; d < 2 * g.E; ++d) {
                     if ((!everywhere && !near(g, d)) || !movable(g, d)) continue;
                     auto hopeless = [&](int, auto&& bound) { const auto b = bound(); return b.saved[0] - b.lost[0] < std::max(1, best[d].gain); };
@@ -255,12 +265,16 @@ template<int S> struct TreeSearch {
     void measure(Tree& t) {
         const Graph g(t);
         vector<int> change(g.E, 0), seen(g.E, 0);
+#ifdef _OPENMP
         #pragma omp parallel
+#endif
         {
             vector<uint32_t> set(2 * g.E);
             vector<uint8_t> any(2 * g.E);
             vector<int> c(g.E, 0), b(g.E, 0);
+#ifdef _OPENMP
             #pragma omp for schedule(static)
+#endif
             for (int i = 0; i < data.p; ++i) {
                 for (int d : g.order) {
                     const int x = g.src[d];
@@ -275,7 +289,9 @@ template<int S> struct TreeSearch {
                     b[e] += data.weight[i] * (any[2 * e] && any[2 * e + 1]);
                 }
             }
+#ifdef _OPENMP
             #pragma omp critical
+#endif
             for (int e = 0; e < g.E; ++e) { change[e] += c[e]; seen[e] += b[e]; }
         }
         const double min_t = min_branch_len(data.m);
@@ -375,12 +391,16 @@ template<int S> struct TreeSearch {
         const Array<Offer> before = std::move(known.offers);
         vector<Array<Offer>> own(workers());
         vector<array<int, 3>> where(2 * g.E);                                // whose list, from, how many
+#ifdef _OPENMP
         #pragma omp parallel
+#endif
         {
             typename Kernels::Arena mem;
             Array<Offer> best;
             auto& mine = own[worker()];
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 1)
+#endif
             for (int d = 0; d < 2 * g.E; ++d) {
                 const bool all = scope == Scope::ALL || near(g, d);
                 const auto from = before.begin() + first[d], to = before.begin() + first[d + 1];
@@ -476,11 +496,15 @@ template<int S> struct TreeSearch {
         const Graph& g = fitch.g;
         const double z_cut = std::sqrt(2.0 * std::log((double)DRAWS));
         vector<vector<int>> chosen(2 * g.E);
+#ifdef _OPENMP
         #pragma omp parallel
+#endif
         {
             typename Kernels::Arena mem;
             Frontier frontier;
+#ifdef _OPENMP
             #pragma omp for schedule(dynamic, 1)
+#endif
             for (int d = 0; d < 2 * g.E; ++d) {
                 if (g.src[d ^ 1] < g.n) continue;
                 const Forecast f = forecast(t, m, d);
@@ -872,7 +896,9 @@ template<int S> struct TreeSearch {
             Pass p;
             for (int k = from; k < from + size; ++k) (k < swaps ? p.swap : p.move).push_back(k < swaps ? k : k - swaps);
             engine.sites(p, x.get());
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static)
+#endif
             for (int k = 0; k < size; ++k) {
                 double mean = 0.0, second = 0.0;
                 for (int c = 0; c < P; ++c) {

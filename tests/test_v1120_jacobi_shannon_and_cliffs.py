@@ -120,77 +120,73 @@ int main() {
         assert res.returncode == 0, f"Jacobi-Sinkhorn / Shannon-EVT check failed: {res.stdout} {res.stderr}"
 
 
-def test_myers_miller_protein_embedding_jacobi_shannon_equivalence_cpp():
-    """Behavioral C++ test: 64-row-tiled try_bka_merge_linear (>32M path forced at threshold=0) must match dense score_profiles + align_gotoh_free on protein profiles with 64-D embeddings (fails on HEAD where _W_EMB is still hardcoded)."""
+def test_tiled_weighted_sinkhorn_eba_matches_dense_cpp():
+    """64-row tiled TiledWeightedSinkhornEBA (>4M-cell path) must match dense sym_jacobi_sinkhorn1_eba across occupancy-weighted protein templates."""
     src_root = os.path.dirname(os.path.abspath(cladon.__file__))
     assert "_W_EMB" not in open(os.path.join(src_root, "engine.py")).read()
     nat = os.path.join(src_root, "_native")
-    with tempfile.TemporaryDirectory() as td:
-        p7 = open(os.path.join(nat, "cladon_plan7_kernel.hpp")).read()
-        open(os.path.join(td, "dense_p7.hpp"), "w").write(
-            p7.replace("> 32000000ULL) return try_bka_merge_linear(PA, PB, am_out);", "> 320000000000ULL) return try_bka_merge_linear(PA, PB, am_out);", 1)
-        )
-        open(os.path.join(td, "linear_p7.hpp"), "w").write(
-            p7.replace("namespace plan7 {", "namespace plan7_lin {", 1)
-              .replace("> 32000000ULL) return try_bka_merge_linear(PA, PB, am_out);", "> 0ULL) return try_bka_merge_linear(PA, PB, am_out);", 1)
-              .replace("<= 4000000ULL", "<= 256ULL", 1)
-        )
-        cpp = r"""
-#include "dense_p7.hpp"
-#include "linear_p7.hpp"
+    cpp = r"""
+#include "cladon_unified_msa.hpp"
 #include <cassert>
 #include <cmath>
 #include <random>
 #include <vector>
 using namespace cladon;
+using namespace cladon::unified_msa;
 int main() {
-    float pi[20]; for (int a = 0; a < 20; ++a) pi[a] = 0.05f;
-    std::vector<float> M(400);
-    for (int a = 0; a < 20; ++a) for (int b = 0; b < 20; ++b) M[a * 20 + b] = (a == b) ? 4.0f : 0.4f;
     std::mt19937 rng(777);
     std::normal_distribution<float> nd(0.0f, 1.0f);
-    const int LA = 140, LB = 135, D = 64, W = 140;
-    std::vector<uint8_t> fl(20); for (auto& x : fl) x = rng() % 20;
-    std::vector<uint8_t> core(110); for (auto& x : core) x = rng() % 20;
-    std::vector<float> core_e(110 * D); for (float& x : core_e) x = nd(rng);
-    std::vector<uint8_t> A(LA), B(LB);
-    std::vector<float> EA(LA * D), EB(LB * D);
-    for (int i = 0; i < LA; ++i) {
-        A[i] = (i >= 15 && i < 125) ? core[i - 15] : (uint8_t)(rng() % 20);
-        for (int d = 0; d < D; ++d) EA[i * D + d] = (i >= 15 && i < 125) ? (0.85f * core_e[(i - 15) * D + d] + 0.3f * nd(rng)) : nd(rng);
+    const int M1 = 145, M2 = 138, D = 64;
+    std::vector<float> E1(M1 * D), E2(M2 * D);
+    std::vector<double> occ(M1);
+    for (int i = 0; i < M1; ++i) {
+        occ[i] = (i % 7 == 0) ? 0.08 : 0.92;
+        double n = 0;
+        for (int d = 0; d < D; ++d) { E1[i * D + d] = nd(rng); n += E1[i * D + d] * E1[i * D + d]; }
+        for (int d = 0; d < D; ++d) E1[i * D + d] /= (float)std::sqrt(n);
     }
-    for (int i = 0; i < LB; ++i) {
-        B[i] = (i >= 10 && i < 120) ? core[i - 10] : (uint8_t)(rng() % 20);
-        for (int d = 0; d < D; ++d) EB[i * D + d] = (i >= 10 && i < 120) ? (0.85f * core_e[(i - 10) * D + d] + 0.3f * nd(rng)) : nd(rng);
+    for (int j = 0; j < M2; ++j) {
+        double n = 0;
+        for (int d = 0; d < D; ++d) {
+            float v = (j < 120) ? (0.8f * E1[j * D + d] + 0.35f * nd(rng)) : nd(rng);
+            E2[j * D + d] = v; n += v * v;
+        }
+        for (int d = 0; d < D; ++d) E2[j * D + d] /= (float)std::sqrt(n);
     }
-    std::vector<int64_t> off{0, LA + 20, LA + LB + 40};
-    std::vector<uint8_t> aa; std::vector<float> z32; std::vector<int> oc;
-    auto push_seq = [&](const std::vector<uint8_t>& s, const std::vector<float>& e) {
-        for (int i = 0; i < 10; ++i) { aa.push_back(fl[i]); oc.push_back(i); for (int d = 0; d < D; ++d) z32.push_back(nd(rng)); }
-        for (size_t i = 0; i < s.size(); ++i) { aa.push_back(s[i]); oc.push_back(10 + (int)i); for (int d = 0; d < D; ++d) z32.push_back(e[i * D + d]); }
-        for (int i = 0; i < 10; ++i) { aa.push_back(fl[10 + i]); oc.push_back(10 + W + i); for (int d = 0; d < D; ++d) z32.push_back(nd(rng)); }
-    };
-    push_seq(A, EA); push_seq(B, EB);
-    std::vector<int> mc; for (int i = 0; i < 10; ++i) mc.push_back(i); for (int i = 0; i < 10; ++i) mc.push_back(10 + W + i);
-    auto o1 = oc, o2 = oc; auto m1 = mc, m2 = mc;
-    int Md = plan7::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, z32.data(), nullptr, nullptr, 20, D, pi, M.data(), nullptr, 1.f, 0.f, 1.f, 0.f, .012f, .86f, .002f, .96f, W + 20, 20, m1.data(), o1.data());
-    int Ml = plan7_lin::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, z32.data(), nullptr, nullptr, 20, D, pi, M.data(), nullptr, 1.f, 0.f, 1.f, 0.f, .012f, .86f, .002f, .96f, W + 20, 20, m2.data(), o2.data());
-    assert(Md == Ml && o1 == o2);
+    std::vector<float> C_dense(M1 * M2), C_raw(M1 * M2);
+    pairs::products_nt(E1.data(), M1, E2.data(), M2, D, C_dense.data(), (size_t)M2);
+    C_raw = C_dense;
+    float w_dense = sym_jacobi_sinkhorn1_eba(C_dense.data(), M1, M2, occ.data(), nullptr);
+
+    TiledWeightedSinkhornEBA ts;
+    ts.init(E1.data(), M1, E2.data(), M2, D, occ.data());
+    assert(std::abs(w_dense - ts.w_evt) < 1e-3f);
+    for (int i = 0; i < M1; ++i) {
+        for (int j = 0; j < M2; ++j) {
+            float z1 = 0.5f * ((C_raw[i * M2 + j] - ts.rmu[i]) * ts.rinv[i] + (C_raw[i * M2 + j] - ts.cmu[j]) * ts.cinv[j]) - ts.alpha[i] - ts.beta[j];
+            float z2 = 0.5f * ((z1 - ts.rmu2[i]) * ts.rinv2[i] + (z1 - ts.cmu2[j]) * ts.cinv2[j]);
+            assert(std::abs(C_dense[i * M2 + j] - z2) < 1e-3f);
+        }
+    }
     return 0;
 }
 """
-        cpp_p, bin_p = os.path.join(td, "mm_emb.cpp"), os.path.join(td, "mm_emb")
+    with tempfile.TemporaryDirectory() as td:
+        cpp_p, bin_p = os.path.join(td, "ts_emb.cpp"), os.path.join(td, "ts_emb")
         open(cpp_p, "w").write(cpp)
-        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", "-ffp-contract=off", f"-I{td}", f"-I{nat}", cpp_p, "-o", bin_p], check=True)
+        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", "-ffp-contract=off", f"-I{nat}", cpp_p, "-o", bin_p], check=True)
         subprocess.run([bin_p], check=True)
 
 
-def test_retired_cliffs_absent_and_plan7_dna_1nat_drift():
-    """Verify all 3 retired KEPT_CLIFFS.md constants (`_W_EMB = 2.0`, `0.5 * t_near`, `0.02f` Taylor-2 crossover) are eliminated and monotone 1-nat KA null-drift inversion returns interior t_mid."""
+def test_retired_cliffs_absent_and_unified_dna_null_compact():
+    """Verify retired internal constants (`_W_EMB`, `0.5 * t_near`, `0.02f`, Plan-7 `match_occ_min`/`col_gamma >= 0.05`/`1-nat` drift) are eliminated and N=300 random DNA stays compact."""
     src_root = os.path.dirname(os.path.abspath(cladon.__file__))
     nat = os.path.join(src_root, "_native")
     assert "_W_EMB" not in open(os.path.join(src_root, "engine.py")).read()
+    assert "_effective_length_backbone_ids" not in open(os.path.join(src_root, "engine.py")).read()
+    assert not os.path.exists(os.path.join(nat, "cladon_plan7_kernel.hpp"))
     assert "0.5 * t_near" not in open(os.path.join(nat, "cladon_native.cpp")).read()
+    assert "ctmc_unit_nat_null_drift_time" not in open(os.path.join(nat, "cladon_native.cpp")).read()
     assert "0.02f" not in open(os.path.join(nat, "cladon_tree_engine.hpp")).read()
 
     cl = cladon.Cladon(device="cpp_lite")
@@ -199,30 +195,7 @@ def test_retired_cliffs_absent_and_plan7_dna_1nat_drift():
     recs = [(f"d{i:04d}", "".join(rg.choice(dna, 150))) for i in range(300)]
     r = cl.align(recs, alphabet="dna", run_null_calibration=True)
     assert r.homologous is False
-    assert r.stats["n_cols"] <= int(1.50 * 150)
-
-    from cladon.evo import build_reversible_dna_gtr
-    from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-    pi, ev, U, Ui = build_reversible_dna_gtr()
-    offs = np.array([0, 20, 40], dtype=np.int64)
-    aa = np.zeros(40, dtype=np.uint8)
-    cids = np.array([0, 1], dtype=np.int32)
-    cpos = np.broadcast_to(np.arange(20, dtype=np.int32)[None, :], (2, 20)).copy()
-    cgam = np.ones(20, dtype=np.float32)
-    ocol = np.empty(40, dtype=np.int32)
-    mm_c, tm_c = ctypes.c_int32(0), ctypes.c_float(0.0)
-    mcols, mgam = np.empty(20, dtype=np.int32), np.empty(20, dtype=np.float32)
-    sgrp, gcw = np.zeros(2, dtype=np.int32), np.full((1, 2), 0.5, dtype=np.float32)
-    cl.lib.cladon_kernel_plan7_project(
-        2, _p_i64(offs), _p_u8(aa), _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None),
-        4, _p_f64(pi), _p_f64(ev), _p_f64(U), _p_f64(Ui),
-        _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None),
-        0, 0.0, 1.0, 0.0, 0.0, 0.0,
-        2, _p_i32(cids), 20, _p_i32(cpos), _p_f32(cgam),
-        0.012, 0.86, 0.002, 0.96, 0.5, 1, _p_i32(sgrp), _p_f32(gcw),
-        _p_i32(ocol), ctypes.byref(mm_c), _p_i32(mcols), _p_f32(mgam), ctypes.byref(tm_c),
-    )
-    assert 0.12 <= float(tm_c.value) <= 0.22, f"Unexpected 1-nat DNA GTR t_mid={tm_c.value}"
+    assert r.stats["n_cols"] <= int(1.05 * 150)
 
 
 def test_cladon_encoder_register_blocked_bit_exact_cpp():

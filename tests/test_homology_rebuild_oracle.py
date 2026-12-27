@@ -1,4 +1,4 @@
-"""5-Part Black-Box Oracle Suite for Unified Exchangeable Homology Null (rebuild-from-reference).
+"""5-Part Black-Box Oracle Suite for Unified Exchangeable Homology Null.
 
 Tests strictly through the public `cladon.align()` / `Cladon` API with zero coupling to internal null modes.
 Pinned FIRST against unmodified v1.14.1 (1723b628) before any v2 code is written.

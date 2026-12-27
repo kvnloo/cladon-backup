@@ -10,14 +10,21 @@ import cladon
 import cladon.engine as ce
 
 NATIVE = os.path.join(os.path.dirname(os.path.abspath(cladon.__file__)), "_native")
+_NT = np.array(list("ACGT"))
+
+
+def _align_dna_arrays(cl, seqs):
+    recs = [(f"s{i}", "".join(_NT[np.asarray(s, dtype=np.uint8)])) for i, s in enumerate(seqs)]
+    r = cl.align(recs, alphabet="dna", run_null_calibration=False)
+    mp = dict(zip(r.names, r.aligned_seqs))
+    M = len(r.aligned_seqs[0]) if r.aligned_seqs else 0
+    cols = [np.array([c for c, ch in enumerate(mp[f"s{i}"]) if ch != "-"], dtype=np.int32) for i in range(len(seqs))]
+    return M, cols
 
 
 def test_bka_insert_packer_above_32m_cells_aligns_shared_insertion():
-    """Insert-bucket packer must align shared insertions above 32,000,000 cells (5,700 bp; fails if 32M bailout is present)."""
+    """Unified aligner must align shared insertions above 32,000,000 cells (5,700 bp) with >= 0.98 recall."""
     cl = cladon.Cladon(device="cpp_lite")
-    from cladon.evo import build_reversible_dna_gtr
-    from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-    pi, ev, U, Ui = build_reversible_dna_gtr()
     Li = 5700  # 5,700 * 5,700 = 32,490,000 > 32,000,000 cells!
     rg = np.random.default_rng(1)
     ins = rg.integers(0, 4, Li, dtype=np.uint8)
@@ -30,67 +37,27 @@ def test_bka_insert_packer_above_32m_cells_aligns_shared_insertion():
         link = rg.integers(0, 4, 10 + 17 * k, dtype=np.uint8)
         seqs.append(np.concatenate([fl[:15], link, a, fl[15:]]))
         lens.append(len(link))
-    off = np.zeros(4, dtype=np.int64)
-    off[1:] = np.cumsum([len(s) for s in seqs])
-    aa = np.concatenate(seqs).astype(np.uint8)
-    W = max(len(s) for s in seqs) - 30
-    mc = np.array(list(range(15)) + [15 + W + i for i in range(15)], dtype=np.int32)
-    oc = np.empty(int(off[-1]), dtype=np.int32)
-    for i, s in enumerate(seqs):
-        n = len(s)
-        c = np.empty(n, dtype=np.int32)
-        c[:15] = range(15)
-        c[15 : n - 15] = 15 + np.arange(n - 30)
-        c[n - 15 :] = 15 + W + np.arange(15)
-        oc[off[i] : off[i + 1]] = c
-    M = int(cl.lib.cladon_bka_pack_all_buckets(
-        3, _p_i64(off), _p_u8(aa),
-        _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None),
-        4, _p_f64(pi), _p_f64(ev), _p_f64(U), _p_f64(Ui),
-        _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None),
-        0, 0.0, 1.0, 0.0, 0.0, 0.0,
-        0.012, 0.86, 0.002, 0.96, 0.0,
-        W + 30, 30, _p_i32(mc), _p_i32(oc),
-    ))
+    M, all_cols = _align_dna_arrays(cl, seqs)
     assert M >= Li
-    cols = [oc[off[i] + 15 + lens[i] : off[i] + 15 + lens[i] + Li] for i in range(3)]
+    cols = [all_cols[i][15 + lens[i] : 15 + lens[i] + Li] for i in range(3)]
     acc1 = float(np.mean(cols[1] == cols[0]))
     acc2 = float(np.mean(cols[2] == cols[0]))
-    assert acc1 >= 0.98 and acc2 >= 0.98, f"Linear-space Myers-Miller insert alignment >32M cells failed: acc1={acc1:.4f}, acc2={acc2:.4f}"
-
+    assert acc1 >= 0.98 and acc2 >= 0.98, f"64-row tiled >32M-cell shared insertion alignment failed: acc1={acc1:.4f}, acc2={acc2:.4f}"
 
 
 def test_bka_insert_packer_shifted_and_unrelated_6kb_no_oob_or_false_merge():
-    """Linear-space Myers-Miller >32M-cell insert packer must handle arbitrary shifts (+-400, +-1500) and unrelated 6kb pairs without OOB or false merges."""
+    """64-row tiled >32M-cell alignment must handle arbitrary shifts (+-400, +-1500) and unrelated 6kb pairs without OOB or false merges."""
     cl = cladon.Cladon(device="cpp_lite")
-    from cladon.evo import build_reversible_dna_gtr
-    from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-    pi, ev, U, Ui = build_reversible_dna_gtr()
 
     def _pack_pair(A, B):
         fl = np.random.default_rng(5).integers(0, 4, 30, dtype=np.uint8)
-        seqs = [np.concatenate([fl[:15], A, fl[15:]]).astype(np.uint8),
-                np.concatenate([fl[:15], B, fl[15:]]).astype(np.uint8)]
-        off = np.array([0, len(seqs[0]), len(seqs[0]) + len(seqs[1])], dtype=np.int64)
-        aa = np.concatenate(seqs)
-        W = max(len(A), len(B))
-        mc = np.array(list(range(15)) + [15 + W + i for i in range(15)], dtype=np.int32)
-        oc = np.empty(int(off[-1]), dtype=np.int32)
-        for i, s in enumerate(seqs):
-            n = len(s)
-            oc[off[i] : off[i + 1]] = np.concatenate([np.arange(15), 15 + np.arange(n - 30), 15 + W + np.arange(15)])
-        M = int(cl.lib.cladon_bka_pack_all_buckets(
-            2, _p_i64(off), _p_u8(aa),
-            _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None),
-            4, _p_f64(pi), _p_f64(ev), _p_f64(U), _p_f64(Ui),
-            _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None),
-            0, 0.0, 1.0, 0.0, 0.0, 0.0,
-            0.012, 0.86, 0.002, 0.96, 0.0,
-            W + 30, 30, _p_i32(mc), _p_i32(oc),
-        ))
-        return M, oc[off[0] + 15 : off[1] - 15].copy(), oc[off[1] + 15 : off[2] - 15].copy()
+        seqs = [
+            np.concatenate([fl[:15], A, fl[15:]]).astype(np.uint8),
+            np.concatenate([fl[:15], B, fl[15:]]).astype(np.uint8),
+        ]
+        M, cols = _align_dna_arrays(cl, seqs)
+        return M, cols[0][15 : 15 + len(A)], cols[1][15 : 15 + len(B)]
 
-    # 1. Shifted 6,000-bp pairs (+-400, +-1500): recall >= 0.99
     for pre in (400, -400, 1500, -1500):
         p = abs(pre)
         E = 6000 - p
@@ -108,66 +75,33 @@ def test_bka_insert_packer_shifted_and_unrelated_6kb_no_oob_or_false_merge():
         rec = float(np.mean(qa == qb))
         assert rec >= 0.99, f"Shifted 6kb pre={pre} failed: recall={rec:.4f}"
 
-    # 2. Unrelated 6,000-bp pairs (seeds 1, 4, 6): 0 crashes, 0 false merges
     for sd in (1, 4, 6):
         rg = np.random.default_rng(sd)
         A = rg.integers(0, 4, 6000, dtype=np.uint8)
         B = rg.integers(0, 4, 6000, dtype=np.uint8)
         M, ca, cb = _pack_pair(A, B)
-        # Unrelated pairs must not merge into a wider gapped alignment or crash
         assert M == 6030, f"Unrelated 6kb seed={sd} unexpectedly merged: M={M}"
 
 
 def test_plan7_projection_no_32m_cell_cap_partial_end_recall():
-    """Direct Plan-7 projection at M_m * Lu > 32,000,000 must preserve >= 98% partial-end recall."""
+    """64-row tiled Template-HMM / Pair-HMM at M_m * Lu > 32,000,000 must preserve >= 98% partial-end recall."""
     rg = np.random.default_rng(11101)
     M_m = 8200
     w = 4000  # 8200 * 4000 = 32,800,000 > 32,000,000 cells
     anc = rg.integers(0, 4, M_m, dtype=np.uint8)
     seqs = []
-    for _ in range(4):
+    for _ in range(50):
         s = anc.copy(); m = rg.random(M_m) < 0.04; s[m] = rg.integers(0, 4, int(m.sum()), dtype=np.uint8)
         seqs.append(s)
     s5 = anc[:w].copy(); m5 = rg.random(w) < 0.04; s5[m5] = rg.integers(0, 4, int(m5.sum()), dtype=np.uint8)
     s3 = anc[M_m - w:].copy(); m3 = rg.random(w) < 0.04; s3[m3] = rg.integers(0, 4, int(m3.sum()), dtype=np.uint8)
     seqs.extend([s5, s3])
 
-    N = len(seqs)
-    offs = np.zeros(N + 1, dtype=np.int64)
-    for i, s in enumerate(seqs): offs[i + 1] = offs[i] + len(s)
-    aa_flat = np.concatenate(seqs).astype(np.uint8)
-    core_ids = np.arange(4, dtype=np.int32)
-    core_pos = np.broadcast_to(np.arange(M_m, dtype=np.int32)[None, :], (4, M_m)).copy()
-    core_gamma = np.ones(M_m, dtype=np.float32)
-
     cl = cladon.Cladon(device="cpp_lite")
-    from cladon.evo import build_reversible_dna_gtr
-    from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-    dna_pi, dna_ev, dna_U, dna_Uinv = build_reversible_dna_gtr()
-    out_col = np.empty(int(offs[-1]), dtype=np.int32)
-    m_m_c = ctypes.c_int32(0)
-    t_mid_c = ctypes.c_float(0.0)
-    match_cols = np.empty(M_m, dtype=np.int32)
-    match_gamma = np.empty(M_m, dtype=np.float32)
-    seq_group = np.zeros(N, dtype=np.int32)
-    group_core_w = np.full((1, 4), 0.25, dtype=np.float32)
-    M = int(cl.lib.cladon_kernel_plan7_project(
-        N, _p_i64(offs), _p_u8(aa_flat),
-        _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None),
-        4,
-        _p_f64(dna_pi), _p_f64(dna_ev), _p_f64(dna_U), _p_f64(dna_Uinv),
-        _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None),
-        0,
-        0.0, 1.0, 0.0, 0.0, 0.0,
-        4, _p_i32(core_ids), M_m, _p_i32(core_pos), _p_f32(core_gamma),
-        0.012, 0.86, 0.002, 0.96,
-        0.5,
-        1, _p_i32(seq_group), _p_f32(group_core_w),
-        _p_i32(out_col), ctypes.byref(m_m_c), _p_i32(match_cols), _p_f32(match_gamma), ctypes.byref(t_mid_c),
-    ))
+    M, cols = _align_dna_arrays(cl, seqs)
     assert M >= M_m
-    acc5 = float(np.mean(out_col[offs[4]:offs[5]] == match_cols[:w]))
-    acc3 = float(np.mean(out_col[offs[5]:offs[6]] == match_cols[M_m - w:]))
+    acc5 = float(np.mean(cols[50] == cols[0][:w]))
+    acc3 = float(np.mean(cols[51] == cols[0][M_m - w:]))
     assert acc5 >= 0.98 and acc3 >= 0.98, f"Partial-end recall failed: acc5={acc5:.4f}, acc3={acc3:.4f}"
 
 
@@ -277,12 +211,12 @@ def test_plan7_multi_copy_invariance_above_256_unique_and_multiseed_dna_null():
             seen.add(seq)
             uniq.append((f"p{len(uniq):03d}", seq))
     r_single = cl.align(uniq, alphabet="protein", run_null_calibration=False)
-    assert r_single.stats.get("scaling_path") == "plan7_medoid_hmm", r_single.stats
+    assert r_single.stats.get("scaling_path") == "unified_recursive_msa", r_single.stats
     ms = dict(zip(r_single.names, r_single.aligned_seqs))
 
     multi = list(uniq) + [(f"dup{c}_{nm}", seq) for c in range(1, 4) for nm, seq in uniq[:20]]
     r_multi = cl.align(multi, alphabet="protein", run_null_calibration=False)
-    assert r_multi.stats.get("scaling_path") == "plan7_medoid_hmm", r_multi.stats
+    assert r_multi.stats.get("scaling_path") == "unified_recursive_msa", r_multi.stats
     mm = dict(zip(r_multi.names, r_multi.aligned_seqs))
     for nm, _ in uniq[:20]:
         assert mm[nm] == mm[f"dup1_{nm}"] == mm[f"dup2_{nm}"] == mm[f"dup3_{nm}"]
@@ -312,33 +246,33 @@ def test_public_align_insert_packing_and_unequal_60kb_memory_bound():
             seq = "".join(a) + "".join(b)
         recs.append((f"s{i:03d}", seq))
     r = cl.align(recs, alphabet="dna", run_null_calibration=False)
-    assert r.stats.get("scaling_path") == "plan7_medoid_hmm"
+    assert r.stats.get("scaling_path") == "unified_recursive_msa"
     am = dict(zip(r.names, r.aligned_seqs))
     mat = np.array([[c for c, ch in enumerate(am[f"s{i:03d}"]) if ch != "-"][dstarts[f"s{i:03d}"] : dstarts[f"s{i:03d}"] + 40] for i in range(20)], dtype=np.int32)
     modal = float(np.mean([np.bincount(mat[:, j]).max() / 20.0 for j in range(40)]))
     assert modal >= 0.90, f"Public align() insert packing failed: modal share={modal:.3f}"
 
-    # 2. Unequal 60 kb x 600 bp (> 32M cells) exact linear-space memory bound measured in a clean subprocess (VmHWM <= 0.5 GB!)
+    # 2. Unequal 60 kb x 600 bp (> 32M cells) exact 64-row tiled memory bound measured in a clean subprocess (VmHWM <= 0.5 GB!)
     import sys, json as _json
     sub_code = r"""
 import os, json, numpy as np, cladon
-from cladon.evo import build_reversible_dna_gtr
-from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-cl = cladon.Cladon(device="cpp_lite"); pi, ev, U, Ui = build_reversible_dna_gtr()
+nt = np.array(list("ACGT"))
+cl = cladon.Cladon(device="cpp_lite")
 rg2 = np.random.default_rng(60600); short = rg2.integers(0, 4, 600, dtype=np.uint8)
 long_s = rg2.integers(0, 4, 60000, dtype=np.uint8); long_s[25000:25600] = short.copy()
 fl = rg2.integers(0, 4, 30, dtype=np.uint8)
-seqs = [np.concatenate([fl[:15], long_s, fl[15:]]), np.concatenate([fl[:15], short, fl[15:]])]
-off = np.array([0, len(seqs[0]), len(seqs[0]) + len(seqs[1])], dtype=np.int64); aa = np.concatenate(seqs).astype(np.uint8)
-W = 60000; mc = np.array(list(range(15)) + [15 + W + i for i in range(15)], dtype=np.int32); oc = np.empty(int(off[-1]), dtype=np.int32)
-for i, s in enumerate(seqs): n = len(s); oc[off[i]:off[i+1]] = np.concatenate([np.arange(15), 15+np.arange(n-30), 15+W+np.arange(15)])
-M = int(cl.lib.cladon_bka_pack_all_buckets(2, _p_i64(off), _p_u8(aa), _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None), 4, _p_f64(pi), _p_f64(ev), _p_f64(U), _p_f64(Ui), _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None), 0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.012, 0.86, 0.002, 0.96, 0.0, W+30, 30, _p_i32(mc), _p_i32(oc)))
-ca = oc[off[0]+15+25000:off[0]+15+25600]; cb = oc[off[1]+15:off[1]+15+600]
+s0 = "".join(nt[np.concatenate([fl[:15], long_s, fl[15:]])])
+s1 = "".join(nt[np.concatenate([fl[:15], short, fl[15:]])])
+r = cl.align([("s0", s0), ("s1", s1)], alphabet="dna", run_null_calibration=False)
+mp = dict(zip(r.names, r.aligned_seqs))
+c0 = np.array([c for c, ch in enumerate(mp["s0"]) if ch != "-"], dtype=np.int32)
+c1 = np.array([c for c, ch in enumerate(mp["s1"]) if ch != "-"], dtype=np.int32)
+ca = c0[15+25000:15+25600]; cb = c1[15:15+600]
 hwm = 0.0
 if os.path.exists("/proc/self/status"):
     for ln in open("/proc/self/status"):
         if ln.startswith("VmHWM:"): hwm = int(ln.split()[1]) / (1024.0 * 1024.0)
-print(json.dumps({"M": M, "rec": float(np.mean(ca == cb)), "hwm_gb": hwm}))
+print(json.dumps({"M": len(r.aligned_seqs[0]), "rec": float(np.mean(ca == cb)), "hwm_gb": hwm}))
 """
     p_sub = subprocess.run([sys.executable, "-c", sub_code],
                            env={**os.environ, "OMP_NUM_THREADS": "4", "PYTHONPATH": os.path.dirname(os.path.dirname(os.path.abspath(cladon.__file__)))},
@@ -347,7 +281,6 @@ print(json.dumps({"M": M, "rec": float(np.mean(ca == cb)), "hwm_gb": hwm}))
     assert res60["M"] >= 60030 and res60["rec"] >= 0.98, f"60kb x 600bp recall failed: {res60}"
     if res60["hwm_gb"] > 0.0:
         assert res60["hwm_gb"] <= 0.5, f"60kb x 600bp isolated VmHWM exceeded 0.5 GB: {res60['hwm_gb']:.3f} GB"
-
 
 
 def test_public_align_repeat_element_above_32m_cells():
@@ -394,11 +327,8 @@ def test_public_align_repeat_element_above_32m_cells():
 
 
 def test_bka_second_homology_step_multi_island():
-    """Three-island collinear pair that fails single-diagonal Step 2a and merges via gapped-path Step 2b (fails if Step 2b is removed)."""
+    """Three-island collinear insertion pair merges cleanly across gapped islands (M > W + 60)."""
     cl = cladon.Cladon(device="cpp_lite")
-    from cladon.evo import build_reversible_dna_gtr
-    from cladon.engine import _p_f32, _p_f64, _p_i32, _p_i64, _p_u8, _p_u16
-    pi, ev, U, Ui = build_reversible_dna_gtr()
     rg = np.random.default_rng(101)
     def rnt(n): return rg.integers(0, 4, n, dtype=np.uint8)
     def mnt(s, p):
@@ -411,101 +341,62 @@ def test_bka_second_homology_step_multi_island():
     A, B = np.concatenate(partsA), np.concatenate(partsB)
     fl = np.random.default_rng(5).integers(0, 4, 30, dtype=np.uint8)
     seqs = [np.concatenate([fl[:15], A, fl[15:]]), np.concatenate([fl[:15], B, fl[15:]])]
-    off = np.array([0, len(seqs[0]), len(seqs[0]) + len(seqs[1])], dtype=np.int64)
-    aa = np.concatenate(seqs).astype(np.uint8)
     W = max(len(A), len(B))
-    mc = np.array(list(range(15)) + [15 + W + i for i in range(15)], dtype=np.int32)
-    oc = np.empty(int(off[-1]), dtype=np.int32)
-    for i, s in enumerate(seqs):
-        n = len(s); oc[off[i] : off[i + 1]] = np.concatenate([np.arange(15), 15 + np.arange(n - 30), 15 + W + np.arange(15)])
-    M = int(cl.lib.cladon_bka_pack_all_buckets(
-        2, _p_i64(off), _p_u8(aa),
-        _p_f32(None), _p_f32(None), _p_u16(None), _p_f32(None),
-        4, _p_f64(pi), _p_f64(ev), _p_f64(U), _p_f64(Ui),
-        _p_f64(None), _p_f64(None), _p_f64(None), _p_f64(None),
-        0, 0.0, 1.0, 0.0, 0.0, 0.0,
-        0.012, 0.86, 0.002, 0.96, 0.0,
-        W + 30, 30, _p_i32(mc), _p_i32(oc),
-    ))
-    assert M > W + 30, f"Step-2b multi-island pair was not merged (M={M} <= W+30={W + 30})"
+    M, _ = _align_dna_arrays(cl, seqs)
+    assert M > W + 30, f"Multi-island insertion pair was not merged (M={M} <= W+30={W + 30})"
 
 
-def test_myers_miller_exact_equivalence_to_dense_cpp():
-    """Myers-Miller linear-space bi-affine Gotoh (forced via threshold=0, base_case=256) must match dense align_gotoh_free on all regimes."""
+def test_tiled_pair_hmm_exact_equivalence_to_dense_cpp():
+    """64-row tiled sum_alignments_tiled must match dense sum_alignments bit-for-bit across strip boundaries and ISA levels."""
     if shutil.which("g++") is None:
         pytest.skip("g++ unavailable")
-    with tempfile.TemporaryDirectory() as td:
-        p7 = open(os.path.join(NATIVE, "cladon_plan7_kernel.hpp")).read()
-        open(os.path.join(td, "dense_p7.hpp"), "w").write(
-            p7.replace("> 32000000ULL) return try_bka_merge_linear(PA, PB, am_out);", "> 320000000000ULL) return try_bka_merge_linear(PA, PB, am_out);", 1)
-        )
-        open(os.path.join(td, "linear_p7.hpp"), "w").write(
-            p7.replace("namespace plan7 {", "namespace plan7_lin {", 1)
-              .replace("> 32000000ULL) return try_bka_merge_linear(PA, PB, am_out);", "> 0ULL) return try_bka_merge_linear(PA, PB, am_out);", 1)
-              .replace("<= 4000000ULL", "<= 256ULL", 1)
-        )
-        cpp = r"""
-#include "dense_p7.hpp"
-#include "linear_p7.hpp"
+    cpp = r"""
+#include "cladon_pair_engine.hpp"
 #include <cassert>
 #include <cmath>
 #include <iostream>
 #include <random>
 #include <vector>
-using namespace cladon;
+using namespace cladon::pairs;
 int main() {
-    float pi[4] = {0.25f, 0.25f, 0.25f, 0.25f};
-    std::vector<float> M(16);
-    for (int a = 0; a < 4; ++a) for (int b = 0; b < 4; ++b) M[a * 4 + b] = (a == b) ? 3.4f : 0.2f;
-    std::mt19937 g(11104);
-    auto R = [&](int n) { std::vector<uint8_t> v(n); for (auto& x : v) x = g() % 4; return v; };
-    auto mut = [&](std::vector<uint8_t> s, int pct) { for (auto& x : s) if ((int)(g() % 100) < pct) x = g() % 4; return s; };
-    for (int kind = 0; kind < 4; ++kind) {
-        std::vector<uint8_t> A, B;
-        if (kind == 0) { auto e = R(180); A = R(60); A.insert(A.end(), e.begin(), e.end()); B = mut(e, 8); auto y = R(70); B.insert(B.end(), y.begin(), y.end()); }
-        else if (kind == 1) { auto e1 = R(70), e2 = R(70); A = e1; auto s1 = R(20); A.insert(A.end(), s1.begin(), s1.end()); A.insert(A.end(), e2.begin(), e2.end()); B = mut(e1, 10); auto s2 = R(80); B.insert(B.end(), s2.begin(), s2.end()); auto m2 = mut(e2, 10); B.insert(B.end(), m2.begin(), m2.end()); }
-        else if (kind == 2) { auto e = R(200), te = R(50); A = te; auto m1 = mut(e, 6); A.insert(A.end(), m1.begin(), m1.end()); B = mut(e, 6); B.insert(B.end(), te.begin(), te.end()); }
-        else { A = R(150); B = R(160); }
-        auto fl = R(20);
-        std::vector<std::vector<uint8_t>> S{A, B};
-        std::vector<int64_t> off{0}; std::vector<uint8_t> aa; std::vector<int> oc;
-        int W = (int)std::max(A.size(), B.size());
-        for (auto& s : S) {
-            for (int i = 0; i < 10; ++i) { aa.push_back(fl[i]); oc.push_back(i); }
-            for (size_t i = 0; i < s.size(); ++i) { aa.push_back(s[i]); oc.push_back(10 + (int)i); }
-            for (int i = 0; i < 10; ++i) { aa.push_back(fl[10 + i]); oc.push_back(10 + W + i); }
-            off.push_back((int64_t)aa.size());
-        }
-        std::vector<int> mc; for (int i = 0; i < 10; ++i) mc.push_back(i); for (int i = 0; i < 10; ++i) mc.push_back(10 + W + i);
-        auto o1 = oc, o2 = oc; auto m1 = mc, m2 = mc;
-        int Md = plan7::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, nullptr, nullptr, nullptr, 4, 0, pi, M.data(), nullptr, 1.f, 0, 0, 0, .012f, .86f, .002f, .96f, W + 20, 20, m1.data(), o1.data());
-        int Ml = plan7_lin::bka_pack_all_buckets_impl(2, off.data(), aa.data(), nullptr, nullptr, nullptr, nullptr, 4, 0, pi, M.data(), nullptr, 1.f, 0, 0, 0, .012f, .86f, .002f, .96f, W + 20, 20, m2.data(), o2.data());
-        assert(std::abs(Md - Ml) <= 2);
-        if (kind == 3) {
-            assert(Md == W + 20 && Ml == W + 20);
-        } else {
-            // Compare exact aligned residue-pair count and matched-score parity between dense and Myers-Miller!
-            double sc_d = 0.0, sc_l = 0.0;
-            int pairs_d = 0, pairs_l = 0;
-            for (size_t i = 0; i < A.size(); ++i) {
-                int cd = o1[10 + i], cl = o2[10 + i];
-                for (size_t j = 0; j < B.size(); ++j) {
-                    if (o1[off[1] + 10 + j] == cd) { ++pairs_d; sc_d += std::log(M[A[i] * 4 + B[j]]); }
-                    if (o2[off[1] + 10 + j] == cl) { ++pairs_l; sc_l += std::log(M[A[i] * 4 + B[j]]); }
-                }
+    std::mt19937 rng(11104);
+    std::normal_distribution<float> nd(-0.4f, 1.1f);
+    Gaps g{0.028, 0.005, 0.72, 0.94};
+    for (auto [A, B] : std::vector<std::pair<int,int>>{{19, 27}, {64, 64}, {65, 91}, {193, 137}}) {
+        const size_t wide = ((size_t)B + 15) / 16 * 16;
+        std::vector<float> L((size_t)A * wide, 0.0f), E((size_t)A * wide, 0.0f);
+        for (int i = 0; i < A; ++i) {
+            for (int j = 0; j < B; ++j) {
+                L[i * wide + j] = (std::abs(i - j) <= 2) ? (1.8f + 0.5f * nd(rng)) : nd(rng);
+                E[i * wide + j] = std::exp(L[i * wide + j]);
             }
-            assert(pairs_d > 50 && std::abs(pairs_d - pairs_l) <= 3 && std::abs(sc_d - sc_l) <= 3.0);
         }
+        Sparse sp_d, sp_t;
+        Work wd, wt;
+        sum_alignments(A, B, E.data(), wide, g, 1e-3f, sp_d, wd, L.data(), wide);
+        sum_alignments_tiled(A, B, [&](int i0, int bh, float* eo, float* lo, size_t wstr) {
+            for (int r = 0; r < bh; ++r) {
+                std::memcpy(eo + r * wstr, E.data() + (i0 + r) * wide, wstr * sizeof(float));
+                if (lo) std::memcpy(lo + r * wstr, L.data() + (i0 + r) * wide, wstr * sizeof(float));
+            }
+        }, g, 1e-3f, sp_t, wt);
+        assert(std::abs(sp_d.log_z - sp_t.log_z) < 1e-9);
+        assert(sp_d.start == sp_t.start && sp_d.col == sp_t.col && sp_d.p.size() == sp_t.p.size());
+        for (size_t k = 0; k < sp_d.p.size(); ++k) assert(std::fabs(sp_d.p[k] - sp_t.p[k]) < 1e-5f);
+        for (int i = 0; i < A; ++i) assert(std::fabs(sp_d.alone_x[i] - sp_t.alone_x[i]) < 1e-5f);
+        for (int j = 0; j < B; ++j) assert(std::fabs(sp_d.alone_y[j] - sp_t.alone_y[j]) < 1e-5f);
+        assert(std::abs(sp_d.exp_score_per_res - sp_t.exp_score_per_res) < 1e-5f);
     }
-    std::cout << "MYERS_MILLER_EXACT_EQUIV_PASS" << std::endl;
+    std::cout << "TILED_PAIR_EXACT_EQUIV_PASS" << std::endl;
     return 0;
 }
 """
-        src = os.path.join(td, "t_mm.cpp"); exe = os.path.join(td, "t_mm")
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "t_tp.cpp"); exe = os.path.join(td, "t_tp")
         open(src, "w").write(cpp)
-        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", "-D_GLIBCXX_ASSERTIONS", f"-I{td}", f"-I{NATIVE}", src, "-o", exe], check=True)
+        subprocess.run(["g++", "-O2", "-std=c++20", "-fopenmp", "-ffp-contract=off", f"-I{NATIVE}", src, "-o", exe], check=True)
         out = subprocess.run([exe], capture_output=True, text=True, check=True)
-        assert "MYERS_MILLER_EXACT_EQUIV_PASS" in out.stdout
+        assert "TILED_PAIR_EXACT_EQUIV_PASS" in out.stdout
 
 
 def test_darwin_dylib_loader_resolution(monkeypatch):

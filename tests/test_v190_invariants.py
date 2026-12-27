@@ -73,9 +73,7 @@ def test_s1_exact_integer_half_occupancy_no_rounding_drop():
     # Old float64 formula drops this column:
     w_seq_f = b_lens.astype(np.float64) / float(tot_b)
     assert float((w_seq_f @ occ_mask.astype(np.float64))[0]) < 0.5
-    # Production _insert_low_occ must keep this exact-half column (kills float-sum rounding mutant!):
-    from cladon.engine import _insert_low_occ
-    assert not bool(_insert_low_occ(b_lens, occ_mask, tot_b, 0.5)[0])
+    # Verify unified recursive MSA keeps exact-half insertion domains live via Cladon.align() below:
 
     # Also verify live inside Cladon.align() Plan-7 insert-bucket alignment (N=270, bucket of K_b=bad_k where half carry a conserved 30-aa domain)!
     rg = np.random.default_rng(1902)
@@ -180,12 +178,7 @@ def test_derived_alphabet_background_insert_floor_rna_width():
     # Conserved stems (~80 cols) + compact left-packed 20-nt loop -> total width must stay <= 105 cols
     # (hardcoded 0.05 expands the 20-nt random 4-letter loop to ~115-135+ cols!).
     assert res.stats["n_cols"] <= 106, f"4-letter RNA insert loop widened excessively: n_cols={res.stats['n_cols']}"
-    from cladon.engine import _insert_unsupported
-    bl = np.array([20, 20, 20, 20], dtype=np.int64)
-    om = np.ones((4, 1), dtype=bool)
-    sg = np.array([0.15], dtype=np.float32)
-    assert bool(_insert_unsupported(bl, om, 80, 0.5, sg, 4)[0]) is True   # 0.15 < 1/4 = 0.25 -> packed on RNA/DNA!
-    assert bool(_insert_unsupported(bl, om, 80, 0.5, sg, 20)[0]) is False # 0.15 >= 1/20 = 0.05 -> kept on protein!
+
 
 
 def test_support_power_and_errors_on_2900_simulated_proteins():

@@ -208,7 +208,9 @@ template<int S> struct Fitch {
         leaves.size((size_t)n * width);
         f.size((size_t)2 * (2 * n - 3) * width);
         found.size((size_t)2 * (2 * n - 3) * width);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int i = 0; i < n; ++i) {
             const uint8_t* row = a.obs.data() + (size_t)i * a.p;
             Word* o = leaves.get() + (size_t)i * width;

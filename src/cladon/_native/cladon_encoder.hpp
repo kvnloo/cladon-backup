@@ -88,14 +88,18 @@ struct ResidueMatrix {
                         #pragma GCC unroll 6
                         for (int r=0;r<R;++r) {
                             const float u=row[size_t(r)*D+k+h];
+#ifdef _OPENMP
                             #pragma omp simd
+#endif
                             for (int j=0;j<outputs;++j) z[r][h][j]+=w[(k+h)*outputs+j]*u;
                         }
                     }
                 }
                 #pragma GCC unroll 6
                 for (int r=0;r<R;++r) {
+#ifdef _OPENMP
                     #pragma omp simd
+#endif
                     for (int j=0;j<outputs;++j) {
                         y[size_t(t+r)*M+o+j]=(((b[o+j]+z[r][0][j])+z[r][1][j])+z[r][2][j])+z[r][3][j];
                     }
@@ -245,7 +249,9 @@ struct CladonHybridEncoder {
         for (int o = 0; o < out_d; ++o) {
             const float* wr = W + (size_t)o * in_d;
             float acc = b[o];
+#ifdef _OPENMP
             #pragma omp simd reduction(+:acc)
+#endif
             for (int i = 0; i < in_d; ++i) {
                 acc += wr[i] * x[i];
             }

@@ -395,7 +395,9 @@ template<int S> struct Stats {
         int E = (int)t.edges.size();
         branch.resize(E); num.fill(0.0);
         vector<Mat<S>> counts(E);
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static)
+#endif
         for (int e = 0; e < E; ++e) {
             auto& c = counts[e]; c.fill(0.0);
             for (int r = 0; r < RATES; ++r) {
@@ -459,10 +461,14 @@ template<int S> double log_likelihood(const Data<S>& data, const Tree& t, const 
         vector<array<int, W>> scaled(units, array<int, W>{});
         for (size_t from = 0; from < order.size(); from += GROUP) {
             const int size = (int)std::min<size_t>(GROUP, order.size() - from);
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static)
+#endif
             for (int k = 0; k < size * RATES; ++k)
                 m.eig.template transition_P_fixed<S>(m.rate[k % RATES] * t.edges[order[from + k / RATES] / 2].length, P[k].data());
+#ifdef _OPENMP
             #pragma omp parallel for schedule(static)
+#endif
             for (int u = 0; u < units; ++u) {
                 const int c = first + u / RATES, r = u % RATES;
                 Partial* const own = f.data() + (size_t)u * depth;

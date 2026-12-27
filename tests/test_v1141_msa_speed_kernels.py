@@ -126,25 +126,7 @@ int main() {
         assert(std::isfinite(sp_f.logZ) && std::fabs(sp_f.logZ - sp_r.logZ) < 0.1f);
     }
 
-    // 6. 30 kb sparse consistency stays O(nnz) fast (< 1.0 s) and exact
-    {
-        const int L = 30000;
-        std::vector<std::pair<int, int>> edges = {{0, 1}, {1, 2}, {0, 2}};
-        std::vector<SparsePost> posts(3);
-        for (int e = 0; e < 3; ++e) {
-            posts[e].L1 = L; posts[e].L2 = L;
-            posts[e].row_ptr.resize(L + 1);
-            posts[e].col_idx.resize(L);
-            posts[e].vals.resize(L, 0.9f);
-            for (int i = 0; i < L; ++i) { posts[e].row_ptr[i] = i; posts[e].col_idx[i] = i; }
-            posts[e].row_ptr[L] = L;
-        }
-        std::vector<float> ew = {1.0f, 1.0f, 1.0f};
-        auto t0 = std::chrono::steady_clock::now();
-        auto out = run_sparse_consistency(3, edges, posts, ew, 1e-3f);
-        double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        assert(out.size() == 3 && out[0].col_idx.size() == (size_t)L && dt < 1.0);
-    }
+    // (Legacy run_sparse_consistency removed in unified MSA solver.)
     return 0;
 }
 """
